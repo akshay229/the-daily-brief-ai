@@ -1,11 +1,11 @@
-import type { Edition, QuizQuestion } from '../types/edition';
+import type { Edition, GenerationApiResponse, NewsStory, QuizQuestion } from '../types/edition';
 
 export type ArchiveFilterMode = 'all' | 'unread' | 'read';
 
 /**
  * Filter newspaper editions by reading status and free-text query across
  * edition metadata, headlines, categories, learning topic, vocabulary word,
- * and fun fact title.
+ * publisher names, and fun fact title.
  */
 export function filterEditions(
   editions: Edition[],
@@ -27,11 +27,12 @@ export function filterEditions(
       edition.dayOfWeek,
       edition.issueNumber,
       edition.sampleLabel,
+      edition.editionType,
       edition.learningTopic.title,
       edition.learningTopic.category,
       edition.wordOfTheDay.word,
       edition.didYouKnow.title,
-      ...edition.stories.map((s) => `${s.headline} ${s.category}`),
+      ...edition.stories.map((s) => `${s.headline} ${s.category} ${s.source.publication}`),
     ]
       .join(' ')
       .toLowerCase();
@@ -76,4 +77,122 @@ export function formatSavedTimestamp(isoString: string): string {
     return 'earlier';
   }
   return parsed.toLocaleString();
+}
+
+/**
+ * Format a publication ISO date cleanly for story attribution lines.
+ */
+export function formatShortDate(isoString: string | null | undefined): string {
+  if (!isoString) return 'Date unavailable';
+  const parsed = new Date(isoString);
+  if (Number.isNaN(parsed.getTime())) return 'Date unavailable';
+  return parsed.toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+/**
+ * Client-side guard ensuring external source links only use http: or https: schemes.
+ */
+export function isSafeExternalHttpUrl(rawUrl: string | undefined): rawUrl is string {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function chooseMotifForCategory(category: string): NewsStory['accentMotif'] {
+  const lower = category.toLowerCase();
+  if (/science|space|climate|environment|nature/.test(lower)) return 'canopy';
+  if (/health|medicine|care|public health/.test(lower)) return 'health';
+  if (/tech|energy|transit|transport|infrastructure/.test(lower)) return 'transit';
+  if (/econ|civic|policy|world|law/.test(lower)) return 'civic';
+  if (/water|ocean|coastal/.test(lower)) return 'coastal';
+  return 'ledger';
+}
+
+/**
+ * Converts a verified server generation payload into the app's Edition shape.
+ */
+export function mapGeneratedResponseToEdition(
+  payload: GenerationApiResponse,
+  sequenceNumber: number
+): Edition {
+  const generatedDate = new Date(payload.generatedAt);
+  const validDate = Number.isNaN(generatedDate.getTime()) ? new Date() : generatedDate;
+  const id = `gen-${validDate.getTime()}`;
+  const issueNumber = `LIVE-${String(sequenceNumber).padStart(3, '0')}`;
+
+  const dateLabel = validDate.toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  });
+  const dayOfWeek = validDate.toLocaleDateString(undefined, { weekday: 'long' });
+
+  const stories: NewsStory[] = payload.edition.stories.map((story, idx) => ({
+    id: `${id}-story-${idx + 1}`,
+    rank: idx === 0 ? 'lead' : 'secondary',
+    category: story.category,
+    readingTimeMinutes: story.readingTimeMinutes,
+    headline: story.headline,
+    originalHeadline: story.originalHeadline,
+    summary: story.summary,
+    whyItMatters: story.whyItMatters,
+    whatCanWeLearn: story.whatCanWeLearn,
+    byline: `Briefing synthesized from ${story.publisher} RSS`,
+    imageAlt: `${story.publisher} report on ${story.category}`,
+    accentMotif: chooseMotifForCategory(story.category),
+    source: {
+      publication: story.publisher,
+      url: story.sourceUrl,
+      publishedAt: story.sourcePublishedAt,
+      isVerifiedExternal: true,
+      note: 'Original reporting belongs to the linked publisher. The summary, significance, and learning note were synthesized from the public RSS headline and excerpt.',
+    },
+  }));
+
+  const quiz: QuizQuestion[] = payload.edition.quiz.map((q, idx) => ({
+    id: `${id}-q-${idx + 1}`,
+    prompt: q.prompt,
+    options: q.options,
+    correctIndex: q.correctIndex,
+    explanation: q.explanation,
+    sourceSection: q.sourceSection,
+  }));
+
+  const totalReadMinutes =
+    stories.reduce((sum, s) => sum + s.readingTimeMinutes, 0) +
+    payload.edition.learningTopic.readingTimeMinutes +
+    2;
+
+  return {
+    id,
+    editionType: 'generated',
+    issueNumber,
+    dateLabel,
+    isoDate: validDate.toISOString(),
+    dayOfWeek,
+    totalReadMinutes,
+    isCurrent: false,
+    sampleLabel: 'AI-Generated Briefing',
+    themeNote:
+      'Generated manually from verified public RSS feeds. Explanatory sections are AI-written and distinct from original publisher reporting.',
+    generatedAt: validDate.toISOString(),
+    model: payload.model,
+    sourcesSummary: payload.sourcesSummary,
+    collectedCount: payload.collectedCount,
+    duplicatesRemoved: payload.duplicatesRemoved,
+    historySkippedCount: payload.historySkippedCount,
+    stories,
+    learningTopic: payload.edition.learningTopic,
+    wordOfTheDay: payload.edition.wordOfTheDay,
+    didYouKnow: payload.edition.didYouKnow,
+    quiz,
+  };
 }

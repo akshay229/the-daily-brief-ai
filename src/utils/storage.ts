@@ -1,9 +1,16 @@
 import type {
+  ContentHistoryPayload,
+  Edition,
   FeedbackEntry,
   SavedQuizResult,
   SavedStoryRef,
   ThemeMode,
 } from '../types/edition';
+import {
+  appendEditionToHistory,
+  createEmptyContentHistory,
+  mergeHistoryWithEditions,
+} from './history';
 
 const KEYS = {
   theme: 'tdb_theme',
@@ -11,6 +18,8 @@ const KEYS = {
   readEditions: 'tdb_read_editions_v1',
   savedStories: 'tdb_saved_stories_v1',
   quizResults: 'tdb_quiz_results_v1',
+  generatedEditions: 'tdb_generated_editions_v1',
+  contentHistory: 'tdb_content_history_v1',
 } as const;
 
 export interface StorageResult<T> {
@@ -134,6 +143,71 @@ export function saveQuizResult(result: SavedQuizResult): Record<string, SavedQui
   const next = { ...current, [result.editionId]: result };
   writeJson(KEYS.quizResults, next);
   return next;
+}
+
+export function loadGeneratedEditions(): Edition[] {
+  const res = readJson<Edition[]>(KEYS.generatedEditions, []);
+  if (!res.ok || !Array.isArray(res.data)) {
+    return [];
+  }
+  return res.data.filter(
+    (item): item is Edition =>
+      Boolean(item) &&
+      typeof item.id === 'string' &&
+      item.editionType === 'generated' &&
+      Array.isArray(item.stories) &&
+      Array.isArray(item.quiz)
+  );
+}
+
+export function saveGeneratedEdition(edition: Edition): StorageResult<Edition[]> {
+  const current = loadGeneratedEditions().filter((e) => e.id !== edition.id);
+  const next = [edition, ...current].slice(0, 15);
+  const res = writeJson(KEYS.generatedEditions, next);
+  return {
+    ok: res.ok,
+    data: res.ok ? next : current,
+    error: res.error,
+  };
+}
+
+export function deleteGeneratedEdition(editionId: string): Edition[] {
+  const next = loadGeneratedEditions().filter((e) => e.id !== editionId);
+  writeJson(KEYS.generatedEditions, next);
+  return next;
+}
+
+export function loadContentHistory(nowMs = Date.now()): ContentHistoryPayload {
+  const res = readJson<ContentHistoryPayload>(
+    KEYS.contentHistory,
+    createEmptyContentHistory()
+  );
+  const base: ContentHistoryPayload =
+    res.ok && res.data && typeof res.data === 'object'
+      ? {
+          stories: Array.isArray(res.data.stories) ? res.data.stories : [],
+          learningTopics: Array.isArray(res.data.learningTopics) ? res.data.learningTopics : [],
+          vocabularyWords: Array.isArray(res.data.vocabularyWords) ? res.data.vocabularyWords : [],
+          didYouKnowFacts: Array.isArray(res.data.didYouKnowFacts) ? res.data.didYouKnowFacts : [],
+          quizQuestions: Array.isArray(res.data.quizQuestions) ? res.data.quizQuestions : [],
+        }
+      : createEmptyContentHistory();
+
+  // Backfill from existing generated editions so upgrades remain 100% compatible
+  const existingEditions = loadGeneratedEditions();
+  const merged = mergeHistoryWithEditions(base, existingEditions, nowMs);
+  writeJson(KEYS.contentHistory, merged);
+  return merged;
+}
+
+export function recordEditionInHistory(
+  edition: Edition,
+  nowMs = Date.now()
+): ContentHistoryPayload {
+  const current = loadContentHistory(nowMs);
+  const updated = appendEditionToHistory(current, edition, nowMs);
+  writeJson(KEYS.contentHistory, updated);
+  return updated;
 }
 
 export function resetAllLocalData(): boolean {

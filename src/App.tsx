@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArchiveView } from './components/ArchiveView';
 import { BriefingSection } from './components/BriefingSection';
 import { EditionSkeleton } from './components/EditionSkeleton';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FeedbackSection } from './components/FeedbackSection';
 import { Footer } from './components/Footer';
+import { GenerateEditionModal } from './components/GenerateEditionModal';
 import { KnowledgeSection } from './components/KnowledgeSection';
 import { Masthead } from './components/Masthead';
 import { QuizSection } from './components/QuizSection';
@@ -13,21 +14,29 @@ import { TopBar } from './components/TopBar';
 import { SAMPLE_EDITIONS } from './data/editions';
 import type {
   AppView,
+  Edition,
   FeedbackEntry,
+  GenerationApiResponse,
   NewsStory,
   SavedQuizResult,
   SavedStoryRef,
   ThemeMode,
 } from './types/edition';
+import { mapGeneratedResponseToEdition } from './utils/editions';
 import {
   clearFeedbackEntries,
+  deleteGeneratedEdition,
+  loadContentHistory,
   loadFeedbackEntries,
+  loadGeneratedEditions,
   loadQuizResults,
   loadReadEditions,
   loadSavedStories,
   loadStoredTheme,
+  recordEditionInHistory,
   resetAllLocalData,
   saveFeedbackEntry,
+  saveGeneratedEdition,
   saveQuizResult,
   saveTheme,
   toggleEditionRead,
@@ -37,10 +46,14 @@ import {
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => loadStoredTheme());
   const [activeView, setActiveView] = useState<AppView>('edition');
+  const [generatedEditions, setGeneratedEditions] = useState<Edition[]>(() =>
+    loadGeneratedEditions()
+  );
   const [activeEditionId, setActiveEditionId] = useState<string>(SAMPLE_EDITIONS[0].id);
   const [isLoadingEdition, setIsLoadingEdition] = useState(false);
   const [readingProgress, setReadingProgress] = useState(0);
   const [inspectingStory, setInspectingStory] = useState<NewsStory | null>(null);
+  const [generatorOpen, setGeneratorOpen] = useState(false);
   const [notice, setNotice] = useState<string>('');
 
   const [readEditionIds, setReadEditionIds] = useState<string[]>(() => loadReadEditions());
@@ -56,8 +69,18 @@ export default function App() {
   const noticeTimerRef = useRef<number | null>(null);
   const [pendingScrollSection, setPendingScrollSection] = useState<string | null>(null);
 
+  const allEditions = useMemo(
+    () => [...generatedEditions, ...SAMPLE_EDITIONS],
+    [generatedEditions]
+  );
+
   const activeEdition =
-    SAMPLE_EDITIONS.find((e) => e.id === activeEditionId) ?? SAMPLE_EDITIONS[0];
+    allEditions.find((e) => e.id === activeEditionId) ?? SAMPLE_EDITIONS[0];
+
+  // Backfill cross-edition repetition history from any pre-existing generated editions
+  useEffect(() => {
+    loadContentHistory();
+  }, []);
 
   // Sync Tailwind v4 `.dark` class on <html>
   useEffect(() => {
@@ -127,7 +150,7 @@ export default function App() {
     noticeTimerRef.current = window.setTimeout(() => {
       setNotice((current) => (current === message ? '' : current));
       noticeTimerRef.current = null;
-    }, 3200);
+    }, 3400);
   };
 
   const handleToggleTheme = () => {
@@ -212,13 +235,49 @@ export default function App() {
     }
   };
 
+  const handleEditionGenerated = (payload: GenerationApiResponse) => {
+    const edition = mapGeneratedResponseToEdition(payload, generatedEditions.length + 1);
+    const saved = saveGeneratedEdition(edition);
+    recordEditionInHistory(edition);
+    if (saved.ok) {
+      setGeneratedEditions(saved.data);
+    } else {
+      setGeneratedEditions((prev) => [edition, ...prev]);
+    }
+    setActiveEditionId(edition.id);
+    setActiveView('edition');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    const skippedSuffix =
+      typeof edition.historySkippedCount === 'number' && edition.historySkippedCount > 0
+        ? ` (${edition.historySkippedCount} recent repeat${
+            edition.historySkippedCount === 1 ? '' : 's'
+          } skipped)`
+        : '';
+    showNotice(
+      saved.ok
+        ? `Generated ${edition.issueNumber} from verified RSS sources${skippedSuffix}.`
+        : 'Generated edition loaded for this session (local storage unavailable).'
+    );
+  };
+
+  const handleDeleteGeneratedEdition = (editionId: string) => {
+    const next = deleteGeneratedEdition(editionId);
+    setGeneratedEditions(next);
+    if (activeEditionId === editionId) {
+      setActiveEditionId(SAMPLE_EDITIONS[0].id);
+    }
+    showNotice('Generated edition removed. Sample editions are preserved.');
+  };
+
   const handleResetLocalData = () => {
     if (resetAllLocalData()) {
+      setGeneratedEditions([]);
       setReadEditionIds([]);
       setSavedStories([]);
       setQuizResults({});
       setFeedbackEntries([]);
-      showNotice('All local reading history, scores, and feedback cleared.');
+      setActiveEditionId(SAMPLE_EDITIONS[0].id);
+      showNotice('All local reading history, scores, feedback, and generated editions cleared.');
     }
   };
 
@@ -248,13 +307,14 @@ export default function App() {
         <main id="main-content" className="flex-1 w-full max-w-6xl mx-auto px-5 sm:px-8">
           {activeView === 'archive' ? (
             <ArchiveView
-              editions={SAMPLE_EDITIONS}
+              editions={allEditions}
               activeEditionId={activeEdition.id}
               readEditionIds={readEditionIds}
               savedStories={savedStories}
               quizResults={quizResults}
               onSelectEdition={switchEdition}
               onRemoveSavedStory={handleRemoveSavedStory}
+              onDeleteGeneratedEdition={handleDeleteGeneratedEdition}
             />
           ) : isLoadingEdition ? (
             <EditionSkeleton />
@@ -269,9 +329,11 @@ export default function App() {
                   setActiveView('archive');
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
+                onOpenGenerator={() => setGeneratorOpen(true)}
               />
 
               <BriefingSection
+                editionType={activeEdition.editionType}
                 stories={activeEdition.stories}
                 savedStories={savedStories}
                 onToggleSaveStory={handleToggleSaveStory}
@@ -279,6 +341,7 @@ export default function App() {
               />
 
               <KnowledgeSection
+                editionType={activeEdition.editionType}
                 learningTopic={activeEdition.learningTopic}
                 wordOfTheDay={activeEdition.wordOfTheDay}
                 didYouKnow={activeEdition.didYouKnow}
@@ -312,6 +375,12 @@ export default function App() {
         />
 
         <SourceModal story={inspectingStory} onClose={() => setInspectingStory(null)} />
+
+        <GenerateEditionModal
+          open={generatorOpen}
+          onClose={() => setGeneratorOpen(false)}
+          onEditionGenerated={handleEditionGenerated}
+        />
 
         {/* Quiet accessible status confirmation toast */}
         {notice && (

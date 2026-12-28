@@ -1,19 +1,22 @@
 import { useEffect, useState } from 'react';
 import { Volume2 } from 'lucide-react';
-import type { DidYouKnowFact, LearningTopic, WordOfTheDay } from '../types/edition';
+import type { DidYouKnowFact, EditionType, LearningTopic, WordOfTheDay } from '../types/edition';
 import { EditorialImage } from './EditorialImage';
 
 interface KnowledgeSectionProps {
+  editionType?: EditionType;
   learningTopic: LearningTopic;
   wordOfTheDay: WordOfTheDay;
   didYouKnow: DidYouKnowFact;
 }
 
 export function KnowledgeSection({
+  editionType = 'sample',
   learningTopic,
   wordOfTheDay,
   didYouKnow,
 }: KnowledgeSectionProps) {
+  const isGenerated = editionType === 'generated';
   const [speechState, setSpeechState] = useState<'idle' | 'speaking' | 'unsupported'>('idle');
 
   useEffect(() => {
@@ -67,6 +70,12 @@ export function KnowledgeSection({
             <span>{learningTopic.category}</span>
             <span aria-hidden="true">·</span>
             <span>{learningTopic.readingTimeMinutes} min read</span>
+            {isGenerated && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>Educational explanation (AI-written)</span>
+              </>
+            )}
           </div>
 
           <h2
@@ -135,6 +144,12 @@ export function KnowledgeSection({
           >
             <p className="text-xs font-semibold tracking-[0.06em] text-[#1B365D] dark:text-[#8EB2E6]">
               03. Word of the Day
+              {isGenerated && (
+                <span className="font-normal text-[#63615B] dark:text-[#9E9C94]">
+                  {' '}
+                  · AI-written
+                </span>
+              )}
             </p>
 
             <div className="mt-4 flex flex-wrap items-baseline justify-between gap-3">
@@ -193,6 +208,12 @@ export function KnowledgeSection({
           <article id="fact" aria-labelledby="fact-heading">
             <p className="text-xs font-semibold tracking-[0.06em] text-[#1B365D] dark:text-[#8EB2E6]">
               04. Did You Know?
+              {isGenerated && (
+                <span className="font-normal text-[#63615B] dark:text-[#9E9C94]">
+                  {' '}
+                  · AI-written
+                </span>
+              )}
             </p>
 
             <h2

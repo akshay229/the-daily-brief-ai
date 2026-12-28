@@ -1,0 +1,766 @@
+import { GoogleGenAI } from '@google/genai';
+import type { ContentHistoryPayload } from '../src/types/edition.ts';
+import { createEmptyContentHistory } from '../src/utils/history.ts';
+import { findRepetitionViolations, type RepetitionViolation } from './history.ts';
+import { canonicalizeUrl } from './rss.ts';
+import type { CollectedArticle, FeedFetchDiagnostic } from './types.ts';
+
+export class GenerationError extends Error {
+  statusCode: number;
+  code: string;
+
+  constructor(message: string, statusCode: number, code: string) {
+    super(message);
+    this.name = 'GenerationError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+export interface GeneratedStoryPayload {
+  category: string;
+  headline: string;
+  originalHeadline: string;
+  readingTimeMinutes: number;
+  summary: string;
+  whyItMatters: string;
+  whatCanWeLearn: string;
+  publisher: string;
+  sourceUrl: string;
+  sourcePublishedAt: string | null;
+}
+
+export interface GeneratedEditionPayload {
+  stories: GeneratedStoryPayload[];
+  learningTopic: {
+    category: string;
+    readingTimeMinutes: number;
+    title: string;
+    subtitle: string;
+    explanation: string;
+    realWorldExample: string;
+    keyTakeaway: string;
+  };
+  wordOfTheDay: {
+    word: string;
+    pronunciation: string;
+    partOfSpeech: string;
+    etymology: string;
+    meaning: string;
+    exampleSentence: string;
+  };
+  didYouKnow: {
+    title: string;
+    fact: string;
+    explanation: string;
+  };
+  quiz: Array<{
+    prompt: string;
+    options: string[];
+    correctIndex: number;
+    explanation: string;
+    sourceSection: string;
+  }>;
+}
+
+export interface ValidatedEditionResult {
+  edition: GeneratedEditionPayload;
+  generatedAt: string;
+  model: string;
+  sourcesSummary: Array<{
+    publisher: string;
+    name: string;
+    succeeded: boolean;
+    itemCount: number;
+    error?: string;
+  }>;
+}
+
+const MODEL_NAME = 'gemini-helium';
+
+const EDITION_JSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    stories: {
+      type: 'array',
+      description: 'Exactly 3 distinct news briefings grounded in the provided RSS items.',
+      items: {
+        type: 'object',
+        properties: {
+          sourceUrl: {
+            type: 'string',
+            description: 'Exact unmodified URL of the selected RSS article.',
+          },
+          category: {
+            type: 'string',
+            description: 'Concise editorial category such as World & Policy or Science & Environment.',
+          },
+          headline: {
+            type: 'string',
+            description: 'Clear, accurate, neutral newspaper headline based strictly on the selected RSS item.',
+          },
+          readingTimeMinutes: {
+            type: 'integer',
+            description: 'Estimated reading time in minutes (2 or 3).',
+          },
+          summary: {
+            type: 'string',
+            description: 'What happened? Concise neutral summary strictly grounded in the RSS headline and description without inventing facts, quotes, or numbers.',
+          },
+          whyItMatters: {
+            type: 'string',
+            description: 'Why does it matter? Clear AI-authored analytical context explaining broader significance without fabricating events.',
+          },
+          whatCanWeLearn: {
+            type: 'string',
+            description: 'What can we learn from it? Practical mental model, media-literacy prompt, or civic takeaway for independent thinking.',
+          },
+        },
+        required: [
+          'sourceUrl',
+          'category',
+          'headline',
+          'readingTimeMinutes',
+          'summary',
+          'whyItMatters',
+          'whatCanWeLearn',
+        ],
+      },
+    },
+    learningTopic: {
+      type: 'object',
+      properties: {
+        category: { type: 'string' },
+        readingTimeMinutes: { type: 'integer' },
+        title: { type: 'string' },
+        subtitle: { type: 'string' },
+        explanation: { type: 'string' },
+        realWorldExample: { type: 'string' },
+        keyTakeaway: { type: 'string' },
+      },
+      required: [
+        'category',
+        'readingTimeMinutes',
+        'title',
+        'subtitle',
+        'explanation',
+        'realWorldExample',
+        'keyTakeaway',
+      ],
+    },
+    wordOfTheDay: {
+      type: 'object',
+      properties: {
+        word: { type: 'string' },
+        pronunciation: { type: 'string' },
+        partOfSpeech: { type: 'string' },
+        etymology: { type: 'string' },
+        meaning: { type: 'string' },
+        exampleSentence: { type: 'string' },
+      },
+      required: ['word', 'pronunciation', 'partOfSpeech', 'etymology', 'meaning', 'exampleSentence'],
+    },
+    didYouKnow: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        fact: { type: 'string' },
+        explanation: { type: 'string' },
+      },
+      required: ['title', 'fact', 'explanation'],
+    },
+    quiz: {
+      type: 'array',
+      description:
+        'Exactly 3 multiple-choice questions testing comprehension, cause and effect, reasoning, and practical application of the learning topic—all strictly answerable from this edition.',
+      items: {
+        type: 'object',
+        properties: {
+          prompt: {
+            type: 'string',
+            description: 'Thoughtful question testing understanding, cause/effect, reasoning, or application rather than verbatim wording.',
+          },
+          options: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Exactly 4 distinct, plausible answer choices with only one clearly correct option.',
+          },
+          correctIndex: { type: 'integer' },
+          explanation: {
+            type: 'string',
+            description: 'Concise explanation grounded solely in this edition.',
+          },
+          sourceSection: {
+            type: 'string',
+            description: 'Exact section where the answer is supported (e.g., Today’s Briefing · Story 01 or Learn Something New).',
+          },
+        },
+        required: ['prompt', 'options', 'correctIndex', 'explanation', 'sourceSection'],
+      },
+    },
+  },
+  required: ['stories', 'learningTopic', 'wordOfTheDay', 'didYouKnow', 'quiz'],
+} as const;
+
+const SYSTEM_INSTRUCTION = [
+  'You are the editor of "The Daily Brief AI", a calm, educational ten-minute daily newspaper designed for independent thinking.',
+  'STRICT FACTUAL ACCURACY RULES:',
+  '1. Select exactly 3 DISTINCT stories from the provided RSS feed items. Prefer diversity across publishers and topics.',
+  '2. Copy each story\'s "sourceUrl" EXACTLY character-for-character from the provided RSS items. Never modify, shorten, or invent a URL.',
+  '3. In "summary" (What the source reported), report ONLY facts clearly present in that item\'s RSS headline and description. NEVER invent events, quotes, motives, statistics, percentages, dollar figures, dates, or people.',
+  '4. In "whyItMatters" and "whatCanWeLearn", write concise, neutral AI-authored analytical framing and learning prompts. Never imply that your analysis was reported by the publisher or introduce new factual claims about the event.',
+  '5. Do NOT repeat any story, learning topic, vocabulary word, Did You Know fact, or quiz question listed in the recently-used exclusion list.',
+  '6. Choose one timeless, well-established "learningTopic" (science, civic literacy, economics, history, systems thinking, or critical thinking) connected thoughtfully to a theme in the briefing.',
+  '7. Choose one useful English "wordOfTheDay" with accurate IPA pronunciation, part of speech, etymology, clear meaning, and original example sentence.',
+  '8. Provide one accurate, well-known "didYouKnow" fact with a concise explanation.',
+  'QUIZ QUALITY RULES:',
+  '9. Write exactly 3 multiple-choice "quiz" questions with 4 distinct, plausible options each (correctIndex 0-3). Avoid verbatim copy-paste recall or obvious joke distractors.',
+  '10. Across the 3 questions, cover: (a) comprehension or cause-and-effect from a briefing story, (b) reasoning or nuance grounded in the edition (briefing, Did You Know, or Word of the Day), and (c) practical application of the Learn Something New concept to a short concrete scenario.',
+  '11. Every correct answer MUST be fully supported by text present inside this edition—never require outside trivia. Keep explanations concise and clear.',
+  '12. Never include markdown formatting, HTML tags, or placeholder text inside string values.',
+].join('\n');
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function extractNotableFigures(text: string): string[] {
+  const matches =
+    text.match(/(?:[$€£]\s*\d[\d,.]*(?:\s*(?:million|billion|trillion))?|\b\d[\d,.]*%|\b\d{1,3}(?:,\d{3})+\b|\b\d{2,}(?:\.\d+)?\b)/gi) ??
+    [];
+  return matches.map((m) => m.toLowerCase().replace(/,/g, '').replace(/\s+/g, ' ').trim());
+}
+
+/**
+ * Flags numeric statistics, percentages, or currency figures introduced in the
+ * "What the source reported" summary that do not appear in the retrieved RSS
+ * headline or excerpt. Single digits are ignored to avoid false positives on words like "3 corridors".
+ */
+export function findUnsupportedFigures(
+  summary: string,
+  sourceHeadline: string,
+  sourceDescription: string
+): string[] {
+  const sourceBlob = `${sourceHeadline} ${sourceDescription}`
+    .toLowerCase()
+    .replace(/,/g, '')
+    .replace(/\s+/g, ' ');
+
+  const candidates = extractNotableFigures(summary);
+  const unsupported: string[] = [];
+
+  for (const figure of candidates) {
+    // Allow publication years if they match a bare 4-digit check inside source text
+    const numericCore = figure.replace(/[^0-9.]/g, '');
+    if (!numericCore) continue;
+    if (!sourceBlob.includes(figure) && !sourceBlob.includes(numericCore)) {
+      unsupported.push(figure);
+    }
+  }
+
+  return Array.from(new Set(unsupported));
+}
+
+/**
+ * Strictly validates generated JSON against the collected RSS articles.
+ * Rejects hallucinated URLs, duplicate stories, unsupported statistics in summaries,
+ * incomplete sections, or malformed quiz items.
+ * Enforces canonical publisher, originalHeadline, sourceUrl, and sourcePublishedAt from RSS data.
+ */
+export function validateGeneratedEdition(
+  rawJson: string,
+  collectedArticles: CollectedArticle[]
+): GeneratedEditionPayload {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new GenerationError(
+      'The AI response was not valid JSON and could not be verified.',
+      502,
+      'INVALID_MODEL_JSON'
+    );
+  }
+
+  if (!parsed || typeof parsed !== 'object') {
+    throw new GenerationError(
+      'The AI response had an unexpected format.',
+      502,
+      'INVALID_MODEL_STRUCTURE'
+    );
+  }
+
+  const data = parsed as Record<string, unknown>;
+  const rawStories = data.stories;
+
+  if (!Array.isArray(rawStories) || rawStories.length !== 3) {
+    throw new GenerationError(
+      'The generated edition must contain exactly 3 verified briefings.',
+      502,
+      'INVALID_STORY_COUNT'
+    );
+  }
+
+  // Index collected articles by canonical URL so source matching is exact and safe
+  const articleMap = new Map<string, CollectedArticle>();
+  for (const article of collectedArticles) {
+    articleMap.set(article.canonicalUrl, article);
+  }
+
+  const usedUrls = new Set<string>();
+  const verifiedStories: GeneratedStoryPayload[] = [];
+
+  for (const rawItem of rawStories) {
+    if (!rawItem || typeof rawItem !== 'object') {
+      throw new GenerationError('A generated briefing was malformed.', 502, 'MALFORMED_STORY');
+    }
+    const item = rawItem as Record<string, unknown>;
+
+    if (!isNonEmptyString(item.sourceUrl)) {
+      throw new GenerationError(
+        'A generated briefing was missing its original source URL.',
+        502,
+        'MISSING_SOURCE_URL'
+      );
+    }
+
+    let canonicalCandidate: string;
+    try {
+      canonicalCandidate = canonicalizeUrl(item.sourceUrl);
+    } catch {
+      throw new GenerationError(
+        'A generated briefing contained an invalid source URL.',
+        502,
+        'INVALID_SOURCE_URL'
+      );
+    }
+
+    const matchedArticle = articleMap.get(canonicalCandidate);
+    if (!matchedArticle) {
+      throw new GenerationError(
+        'Validation blocked a briefing whose source URL did not match any retrieved RSS article.',
+        502,
+        'UNVERIFIED_SOURCE_URL'
+      );
+    }
+
+    if (usedUrls.has(matchedArticle.canonicalUrl)) {
+      throw new GenerationError(
+        'Validation blocked duplicate source URLs across the generated briefings.',
+        502,
+        'DUPLICATE_SOURCE_URL'
+      );
+    }
+    usedUrls.add(matchedArticle.canonicalUrl);
+
+    if (
+      !isNonEmptyString(item.headline) ||
+      !isNonEmptyString(item.summary) ||
+      !isNonEmptyString(item.whyItMatters) ||
+      !isNonEmptyString(item.whatCanWeLearn) ||
+      !isNonEmptyString(item.category)
+    ) {
+      throw new GenerationError(
+        'A generated briefing was missing required editorial fields.',
+        502,
+        'INCOMPLETE_STORY'
+      );
+    }
+
+    const unsupportedFigures = findUnsupportedFigures(
+      item.summary,
+      matchedArticle.headline,
+      matchedArticle.description
+    );
+    if (unsupportedFigures.length > 0) {
+      throw new GenerationError(
+        `Validation blocked unsupported statistic(s) in a briefing summary (${unsupportedFigures.join(', ')}) that were not present in the retrieved RSS excerpt.`,
+        502,
+        'UNSUPPORTED_SUMMARY_FACTS'
+      );
+    }
+
+    const readMinutes =
+      typeof item.readingTimeMinutes === 'number' &&
+      Number.isFinite(item.readingTimeMinutes) &&
+      item.readingTimeMinutes >= 1 &&
+      item.readingTimeMinutes <= 10
+        ? Math.round(item.readingTimeMinutes)
+        : 2;
+
+    verifiedStories.push({
+      category: item.category.trim(),
+      headline: item.headline.trim(),
+      originalHeadline: matchedArticle.headline,
+      readingTimeMinutes: readMinutes,
+      summary: item.summary.trim(),
+      whyItMatters: item.whyItMatters.trim(),
+      whatCanWeLearn: item.whatCanWeLearn.trim(),
+      // Authoritative attribution ALWAYS comes from the collected RSS article, never model output
+      publisher: matchedArticle.publisher,
+      sourceUrl: matchedArticle.url,
+      sourcePublishedAt: matchedArticle.publishedAt,
+    });
+  }
+
+  // Validate learning topic
+  const lt = data.learningTopic as Record<string, unknown> | undefined;
+  if (
+    !lt ||
+    !isNonEmptyString(lt.category) ||
+    !isNonEmptyString(lt.title) ||
+    !isNonEmptyString(lt.subtitle) ||
+    !isNonEmptyString(lt.explanation) ||
+    !isNonEmptyString(lt.realWorldExample) ||
+    !isNonEmptyString(lt.keyTakeaway)
+  ) {
+    throw new GenerationError(
+      'The generated educational topic was incomplete.',
+      502,
+      'INCOMPLETE_LEARNING_TOPIC'
+    );
+  }
+
+  // Validate word of the day
+  const wotd = data.wordOfTheDay as Record<string, unknown> | undefined;
+  if (
+    !wotd ||
+    !isNonEmptyString(wotd.word) ||
+    !isNonEmptyString(wotd.pronunciation) ||
+    !isNonEmptyString(wotd.partOfSpeech) ||
+    !isNonEmptyString(wotd.etymology) ||
+    !isNonEmptyString(wotd.meaning) ||
+    !isNonEmptyString(wotd.exampleSentence)
+  ) {
+    throw new GenerationError(
+      'The generated vocabulary word was incomplete.',
+      502,
+      'INCOMPLETE_WORD'
+    );
+  }
+
+  // Validate did you know
+  const dyk = data.didYouKnow as Record<string, unknown> | undefined;
+  if (
+    !dyk ||
+    !isNonEmptyString(dyk.title) ||
+    !isNonEmptyString(dyk.fact) ||
+    !isNonEmptyString(dyk.explanation)
+  ) {
+    throw new GenerationError(
+      'The generated fact section was incomplete.',
+      502,
+      'INCOMPLETE_FACT'
+    );
+  }
+
+  // Validate 3 quiz questions
+  const rawQuiz = data.quiz;
+  if (!Array.isArray(rawQuiz) || rawQuiz.length !== 3) {
+    throw new GenerationError(
+      'The generated edition must contain exactly 3 quiz questions.',
+      502,
+      'INVALID_QUIZ_COUNT'
+    );
+  }
+
+  const verifiedQuiz: GeneratedEditionPayload['quiz'] = [];
+  for (const rq of rawQuiz) {
+    if (!rq || typeof rq !== 'object') {
+      throw new GenerationError('A generated quiz question was malformed.', 502, 'MALFORMED_QUIZ');
+    }
+    const q = rq as Record<string, unknown>;
+    const options = Array.isArray(q.options)
+      ? q.options.filter((opt): opt is string => isNonEmptyString(opt)).map((opt) => opt.trim())
+      : [];
+
+    if (
+      !isNonEmptyString(q.prompt) ||
+      q.prompt.trim().length < 20 ||
+      options.length !== 4 ||
+      new Set(options.map((o) => o.toLowerCase())).size !== 4 ||
+      typeof q.correctIndex !== 'number' ||
+      !Number.isInteger(q.correctIndex) ||
+      q.correctIndex < 0 ||
+      q.correctIndex >= options.length ||
+      !isNonEmptyString(q.explanation)
+    ) {
+      throw new GenerationError(
+        'A generated quiz question failed accuracy/structure checks.',
+        502,
+        'INVALID_QUIZ_QUESTION'
+      );
+    }
+
+    verifiedQuiz.push({
+      prompt: q.prompt.trim(),
+      options,
+      correctIndex: q.correctIndex,
+      explanation: q.explanation.trim(),
+      sourceSection: isNonEmptyString(q.sourceSection) ? q.sourceSection.trim() : 'This Edition',
+    });
+  }
+
+  return {
+    stories: verifiedStories,
+    learningTopic: {
+      category: lt.category.trim(),
+      readingTimeMinutes:
+        typeof lt.readingTimeMinutes === 'number' &&
+        Number.isFinite(lt.readingTimeMinutes) &&
+        lt.readingTimeMinutes >= 1 &&
+        lt.readingTimeMinutes <= 10
+          ? Math.round(lt.readingTimeMinutes)
+          : 2,
+      title: lt.title.trim(),
+      subtitle: lt.subtitle.trim(),
+      explanation: lt.explanation.trim(),
+      realWorldExample: lt.realWorldExample.trim(),
+      keyTakeaway: lt.keyTakeaway.trim(),
+    },
+    wordOfTheDay: {
+      word: wotd.word.trim(),
+      pronunciation: wotd.pronunciation.trim(),
+      partOfSpeech: wotd.partOfSpeech.trim(),
+      etymology: wotd.etymology.trim(),
+      meaning: wotd.meaning.trim(),
+      exampleSentence: wotd.exampleSentence.trim(),
+    },
+    didYouKnow: {
+      title: dyk.title.trim(),
+      fact: dyk.fact.trim(),
+      explanation: dyk.explanation.trim(),
+    },
+    quiz: verifiedQuiz,
+  };
+}
+
+function classifyGeminiError(err: unknown): GenerationError {
+  if (err instanceof GenerationError) return err;
+
+  const message = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number })?.status;
+
+  if (status === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(message)) {
+    return new GenerationError(
+      'AI generation quota or rate limit was reached. Wait a moment before retrying or review your API tier.',
+      429,
+      'RATE_LIMITED'
+    );
+  }
+
+  if (status === 403 || status === 401 || /API_KEY_INVALID|PERMISSION_DENIED|unauthorized/i.test(message)) {
+    return new GenerationError(
+      'The server-side Gemini API key could not be verified. Check Settings > Secrets.',
+      502,
+      'API_KEY_ERROR'
+    );
+  }
+
+  if (/abort|timeout|ETIMEDOUT/i.test(message)) {
+    return new GenerationError(
+      'Edition generation timed out while waiting for the AI service. Please try again.',
+      504,
+      'GENERATION_TIMEOUT'
+    );
+  }
+
+  return new GenerationError(
+    `Could not generate edition from the AI service: ${message}`,
+    502,
+    'UPSTREAM_GENERATION_ERROR'
+  );
+}
+
+function buildHistoryExclusionBlock(
+  history: ContentHistoryPayload,
+  retryViolations: RepetitionViolation[]
+): string {
+  const lines: string[] = [];
+
+  if (history.learningTopics.length > 0) {
+    lines.push(
+      `Previously used learning topics (60-day window — do NOT repeat or paraphrase): ${history.learningTopics
+        .slice(0, 25)
+        .map((t) => `"${t.title}"`)
+        .join(', ')}`
+    );
+  }
+
+  if (history.vocabularyWords.length > 0) {
+    lines.push(
+      `Previously used vocabulary words (90-day window — do NOT repeat): ${history.vocabularyWords
+        .slice(0, 40)
+        .map((w) => `"${w.word}"`)
+        .join(', ')}`
+    );
+  }
+
+  if (history.didYouKnowFacts.length > 0) {
+    lines.push(
+      `Previously used Did You Know facts (90-day window — do NOT repeat): ${history.didYouKnowFacts
+        .slice(0, 30)
+        .map((f) => `"${f.title}"`)
+        .join(', ')}`
+    );
+  }
+
+  if (history.quizQuestions.length > 0) {
+    lines.push(
+      `Previously used quiz prompts (do NOT reuse similar questions): ${history.quizQuestions
+        .slice(0, 30)
+        .map((q) => `"${q.prompt}"`)
+        .join('; ')}`
+    );
+  }
+
+  if (retryViolations.length > 0) {
+    lines.push(
+      '',
+      'RETRY CORRECTION — Your previous attempt repeated recent content. Replace these immediately with completely fresh items:'
+    );
+    for (const v of retryViolations) {
+      lines.push(`- ${v.section}: "${v.value}" matched recent "${v.matched}"`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Generates and validates a structured Daily Brief edition from collected RSS articles,
+ * enforcing factual grounding and cross-edition repetition prevention.
+ */
+export async function generateEditionFromArticles(
+  articles: CollectedArticle[],
+  diagnostics: FeedFetchDiagnostic[],
+  options?: {
+    aiClient?: Pick<GoogleGenAI, 'interactions'>;
+    apiKey?: string;
+    maxAttempts?: number;
+    contentHistory?: ContentHistoryPayload;
+    nowMs?: number;
+  }
+): Promise<ValidatedEditionResult> {
+  const history = options?.contentHistory ?? createEmptyContentHistory();
+  const nowMs = options?.nowMs ?? Date.now();
+
+  if (articles.length < 3) {
+    throw new GenerationError(
+      `Only ${articles.length} valid unique article(s) were retrieved from the selected RSS feeds. At least 3 are required to generate a real edition—no fictional stories were created.`,
+      422,
+      'INSUFFICIENT_ARTICLES'
+    );
+  }
+
+  const apiKey = options?.apiKey ?? process.env.GEMINI_API_KEY;
+  if (!options?.aiClient && (!apiKey || apiKey.trim().length === 0)) {
+    throw new GenerationError(
+      'Server-side GEMINI_API_KEY is not configured. Check Settings > Secrets before generating a live edition.',
+      503,
+      'MISSING_API_KEY'
+    );
+  }
+
+  const ai =
+    options?.aiClient ??
+    new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+
+  // Cap prompt payload to the top 15 freshest unique items across feeds to respect free-tier token quotas
+  const candidates = articles.slice(0, 15).map((item, idx) => ({
+    index: idx + 1,
+    publisher: item.publisher,
+    category: item.category,
+    headline: item.headline,
+    description: item.description || '(No short description provided in feed.)',
+    publishedAt: item.publishedAt ?? 'Date unavailable in feed',
+    sourceUrl: item.url,
+  }));
+
+  const maxAttempts = options?.maxAttempts ?? 3;
+  let lastError: GenerationError | null = null;
+  let retryViolations: RepetitionViolation[] = [];
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const exclusionBlock = buildHistoryExclusionBlock(history, retryViolations);
+    const userPrompt = [
+      `Today's edition generation timestamp (UTC): ${new Date(nowMs).toISOString()}`,
+      'Below are real, freshly collected public RSS feed items (headlines, dates, brief excerpts, and exact original article URLs).',
+      'Select 3 distinct stories (preferably from different publishers) and produce the complete edition JSON following every factual accuracy and quiz quality rule.',
+      exclusionBlock ? `\nRECENTLY USED CONTENT — AVOID REPETITION (do not treat as news sources):\n${exclusionBlock}` : '',
+      '',
+      JSON.stringify(candidates, null, 2),
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: MODEL_NAME,
+        input: userPrompt,
+        system_instruction: SYSTEM_INSTRUCTION,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: EDITION_JSON_SCHEMA,
+        },
+      });
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        throw new GenerationError(
+          'The AI service returned an empty edition response.',
+          502,
+          'EMPTY_MODEL_OUTPUT'
+        );
+      }
+
+      const validated = validateGeneratedEdition(rawText, articles);
+
+      // Check educational content & selected stories against cross-edition history
+      const violations = findRepetitionViolations(validated, history, nowMs);
+      if (violations.length > 0) {
+        retryViolations = violations;
+        const summary = violations
+          .map((v) => `${v.section} ("${v.value}")`)
+          .join(', ');
+        throw new GenerationError(
+          `Could not generate fresh non-repetitive content after ${attempt} attempt(s). Repeated items: ${summary}.`,
+          422,
+          'REPETITIVE_CONTENT'
+        );
+      }
+
+      return {
+        edition: validated,
+        generatedAt: new Date(nowMs).toISOString(),
+        model: MODEL_NAME,
+        sourcesSummary: diagnostics.map((d) => ({
+          publisher: d.publisher,
+          name: d.name,
+          succeeded: d.succeeded,
+          itemCount: d.itemCount,
+          error: d.error,
+        })),
+      };
+    } catch (err) {
+      lastError = classifyGeminiError(err);
+      // Do not retry non-transient errors (quota, missing key, invalid key)
+      if (
+        attempt >= maxAttempts ||
+        lastError.code === 'RATE_LIMITED' ||
+        lastError.code === 'API_KEY_ERROR' ||
+        lastError.code === 'MISSING_API_KEY'
+      ) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 350 * attempt));
+    }
+  }
+
+  throw lastError ?? new GenerationError('Edition generation failed.', 502, 'GENERATION_FAILED');
+}

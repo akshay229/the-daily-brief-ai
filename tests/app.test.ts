@@ -376,14 +376,17 @@ describe('Component SSR smoke checks', () => {
             onToggleRead: noop,
             onReturnToCurrent: noop,
             onOpenArchive: noop,
+            onOpenGenerator: noop,
           }),
           React.createElement(BriefingSection, {
+            editionType: edition.editionType,
             stories: edition.stories,
             savedStories: [],
             onToggleSaveStory: noop,
             onInspectSource: noop,
           }),
           React.createElement(KnowledgeSection, {
+            editionType: edition.editionType,
             learningTopic: edition.learningTopic,
             wordOfTheDay: edition.wordOfTheDay,
             didYouKnow: edition.didYouKnow,
@@ -476,6 +479,7 @@ describe('Component SSR smoke checks', () => {
         },
         onSelectEdition: () => {},
         onRemoveSavedStory: () => {},
+        onDeleteGeneratedEdition: () => {},
       })
     );
 
@@ -483,5 +487,6 @@ describe('Component SSR smoke checks', () => {
     assert.ok(html.includes('Issue No. 000'));
     assert.ok(html.includes('Quiz 3/3'));
     assert.ok(html.includes('>Read<'));
+    assert.ok(!html.includes('Generate New Edition'));
   });
 });

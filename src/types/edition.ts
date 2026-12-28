@@ -2,18 +2,17 @@ export type ThemeMode = 'light' | 'dark';
 
 export type AppView = 'edition' | 'archive';
 
-export type StoryCategory =
-  | 'Energy & Transit'
-  | 'Urban Design'
-  | 'Science & Archives'
-  | 'Water & Engineering'
-  | 'Public Health'
-  | 'Civic Economics';
+export type EditionType = 'sample' | 'generated';
+
+export type StoryCategory = string;
 
 export interface StorySourcePlaceholder {
   publication: string;
-  referenceCode: string;
+  referenceCode?: string;
   note: string;
+  url?: string;
+  publishedAt?: string | null;
+  isVerifiedExternal?: boolean;
 }
 
 export interface NewsStory {
@@ -22,8 +21,10 @@ export interface NewsStory {
   category: StoryCategory;
   readingTimeMinutes: number;
   headline: string;
+  originalHeadline?: string;
   summary: string;
   whyItMatters: string;
+  whatCanWeLearn?: string;
   byline: string;
   imageUrl?: string;
   imageAlt: string;
@@ -69,8 +70,17 @@ export interface QuizQuestion {
   sourceSection: string;
 }
 
+export interface EditionSourceSummary {
+  publisher: string;
+  name: string;
+  succeeded: boolean;
+  itemCount: number;
+  error?: string;
+}
+
 export interface Edition {
   id: string;
+  editionType: EditionType;
   issueNumber: string;
   dateLabel: string;
   isoDate: string;
@@ -79,11 +89,85 @@ export interface Edition {
   isCurrent: boolean;
   sampleLabel: string;
   themeNote: string;
+  generatedAt?: string;
+  model?: string;
+  sourcesSummary?: EditionSourceSummary[];
+  collectedCount?: number;
+  duplicatesRemoved?: number;
+  historySkippedCount?: number;
   stories: NewsStory[];
   learningTopic: LearningTopic;
   wordOfTheDay: WordOfTheDay;
   didYouKnow: DidYouKnowFact;
   quiz: QuizQuestion[];
+}
+
+export interface ContentHistoryPayload {
+  stories: Array<{
+    canonicalUrl: string;
+    normalizedHeadline: string;
+    generatedAt: string;
+  }>;
+  learningTopics: Array<{
+    title: string;
+    generatedAt: string;
+  }>;
+  vocabularyWords: Array<{
+    word: string;
+    generatedAt: string;
+  }>;
+  didYouKnowFacts: Array<{
+    title: string;
+    fact: string;
+    generatedAt: string;
+  }>;
+  quizQuestions: Array<{
+    prompt: string;
+    generatedAt: string;
+  }>;
+}
+
+export interface RssSourceInfo {
+  id: string;
+  publisher: string;
+  name: string;
+  category: string;
+  feedUrl: string;
+  enabled: boolean;
+  licenseNote: string;
+}
+
+export interface GenerationApiResponse {
+  edition: {
+    stories: Array<{
+      category: string;
+      headline: string;
+      originalHeadline: string;
+      readingTimeMinutes: number;
+      summary: string;
+      whyItMatters: string;
+      whatCanWeLearn: string;
+      publisher: string;
+      sourceUrl: string;
+      sourcePublishedAt: string | null;
+    }>;
+    learningTopic: LearningTopic;
+    wordOfTheDay: WordOfTheDay;
+    didYouKnow: DidYouKnowFact;
+    quiz: Array<{
+      prompt: string;
+      options: string[];
+      correctIndex: number;
+      explanation: string;
+      sourceSection: string;
+    }>;
+  };
+  generatedAt: string;
+  model: string;
+  sourcesSummary: EditionSourceSummary[];
+  collectedCount: number;
+  duplicatesRemoved: number;
+  historySkippedCount?: number;
 }
 
 export interface FeedbackEntry {

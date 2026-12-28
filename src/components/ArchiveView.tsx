@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowRight, Bookmark, Check, Search } from 'lucide-react';
+import { ArrowRight, Bookmark, Check, Search, Trash2 } from 'lucide-react';
 import type { Edition, SavedQuizResult, SavedStoryRef } from '../types/edition';
 import { filterEditions, type ArchiveFilterMode } from '../utils/editions';
 
@@ -11,6 +11,7 @@ interface ArchiveViewProps {
   quizResults: Record<string, SavedQuizResult>;
   onSelectEdition: (editionId: string) => void;
   onRemoveSavedStory: (storyId: string) => void;
+  onDeleteGeneratedEdition: (editionId: string) => void;
 }
 
 export function ArchiveView({
@@ -21,6 +22,7 @@ export function ArchiveView({
   quizResults,
   onSelectEdition,
   onRemoveSavedStory,
+  onDeleteGeneratedEdition,
 }: ArchiveViewProps) {
   const [query, setQuery] = useState('');
   const [filterMode, setFilterMode] = useState<ArchiveFilterMode>('all');
@@ -30,19 +32,22 @@ export function ArchiveView({
   return (
     <section aria-labelledby="archive-heading" className="py-10 sm:py-14">
       <div className="pb-6 border-b border-[#E2E0D8] dark:border-[#262A30]">
-        <p className="text-xs font-semibold tracking-[0.06em] text-[#1B365D] dark:text-[#8EB2E6]">
-          Reading History
-        </p>
-        <h1
-          id="archive-heading"
-          className="mt-1 font-serif text-3xl sm:text-4xl font-semibold text-[#141413] dark:text-[#F5F3EE]"
-        >
-          Sample Editions Archive
-        </h1>
-        <p className="mt-3 text-[15px] leading-relaxed text-[#52514C] dark:text-[#B4B2AA] max-w-2xl">
-          Revisit earlier fictional preview issues to review summaries, vocabulary, or retake a
-          recall quiz. Automated daily editions are not enabled in this version.
-        </p>
+        <div>
+          <p className="text-xs font-semibold tracking-[0.06em] text-[#1B365D] dark:text-[#8EB2E6]">
+            Reading History
+          </p>
+          <h1
+            id="archive-heading"
+            className="mt-1 font-serif text-3xl sm:text-4xl font-semibold text-[#141413] dark:text-[#F5F3EE]"
+          >
+            Editions Archive
+          </h1>
+          <p className="mt-3 text-[15px] leading-relaxed text-[#52514C] dark:text-[#B4B2AA] max-w-2xl">
+            Browse, search, filter, reopen, or remove saved editions. Preserved fictional sample
+            issues stay separate from AI-generated briefings, and automated daily scheduling is
+            not enabled.
+          </p>
+        </div>
       </div>
 
       {/* Filter & Search Toolbar */}
@@ -85,7 +90,7 @@ export function ArchiveView({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search headlines, words, topics..."
-            aria-label="Search sample editions"
+            aria-label="Search editions"
             className="w-full pl-9 pr-3 py-2 text-sm bg-[#FFFFFF] dark:bg-[#16191D] text-[#141413] dark:text-[#F1EFEA] placeholder:text-[#8A8880] dark:placeholder:text-[#6F6D66] border border-[#D4D1C7] dark:border-[#323741] rounded-sm focus:border-[#1B365D] dark:focus:border-[#8EB2E6] focus:outline-none"
           />
         </div>
@@ -95,7 +100,7 @@ export function ArchiveView({
       {filteredEditions.length === 0 ? (
         <div className="py-16 text-center border-b border-[#E2E0D8] dark:border-[#262A30]">
           <p className="font-serif text-xl text-[#141413] dark:text-[#F5F3EE]">
-            No matching sample editions found
+            No matching editions found
           </p>
           <p className="mt-2 text-sm text-[#52514C] dark:text-[#AEACA4]">
             Try clearing your search term or switching back to all issues.
@@ -117,6 +122,7 @@ export function ArchiveView({
             const isRead = readEditionIds.includes(edition.id);
             const isActive = activeEditionId === edition.id;
             const quizResult = quizResults[edition.id];
+            const isGenerated = edition.editionType === 'generated';
 
             return (
               <article
@@ -126,7 +132,11 @@ export function ArchiveView({
                 <div className="md:col-span-3 space-y-1 text-xs text-[#52514C] dark:text-[#AEACA4] tabular-nums">
                   <p className="font-semibold text-[#1B365D] dark:text-[#8EB2E6]">
                     Issue No. {edition.issueNumber}
-                    {edition.isCurrent ? ' · Latest' : ' · Previous'}
+                    {isGenerated
+                      ? ' · Live RSS'
+                      : edition.isCurrent
+                      ? ' · Latest Sample'
+                      : ' · Previous Sample'}
                   </p>
                   <p className="text-sm font-medium text-[#141413] dark:text-[#EAE8E3]">
                     {edition.dateLabel}
@@ -162,7 +172,7 @@ export function ArchiveView({
                   </p>
                 </div>
 
-                <div className="md:col-span-2 md:flex md:justify-end">
+                <div className="md:col-span-2 flex flex-row md:flex-col items-start md:items-end gap-2">
                   <button
                     type="button"
                     onClick={() => onSelectEdition(edition.id)}
@@ -175,6 +185,17 @@ export function ArchiveView({
                     <span>{isActive ? 'Open again' : 'Read edition'}</span>
                     <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
                   </button>
+
+                  {isGenerated && (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteGeneratedEdition(edition.id)}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[#7F1D1D] dark:text-[#FCA5A5] hover:underline underline-offset-4 cursor-pointer py-1"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Remove</span>
+                    </button>
+                  )}
                 </div>
               </article>
             );

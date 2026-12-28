@@ -1,5 +1,6 @@
-import { ArrowLeft, Check, Printer } from 'lucide-react';
+import { ArrowLeft, Check, Printer, RefreshCw } from 'lucide-react';
 import type { Edition } from '../types/edition';
+import { formatSavedTimestamp } from '../utils/editions';
 
 interface MastheadProps {
   edition: Edition;
@@ -7,6 +8,7 @@ interface MastheadProps {
   onToggleRead: () => void;
   onReturnToCurrent: () => void;
   onOpenArchive: () => void;
+  onOpenGenerator: () => void;
 }
 
 export function Masthead({
@@ -15,7 +17,10 @@ export function Masthead({
   onToggleRead,
   onReturnToCurrent,
   onOpenArchive,
+  onOpenGenerator,
 }: MastheadProps) {
+  const isGenerated = edition.editionType === 'generated';
+
   return (
     <section
       aria-label="Edition masthead"
@@ -37,7 +42,7 @@ export function Masthead({
           <span>{edition.totalReadMinutes} min daily edition</span>
         </div>
 
-        <div className="flex items-center gap-4 no-print">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 no-print">
           {!edition.isCurrent && (
             <button
               type="button"
@@ -48,6 +53,14 @@ export function Masthead({
               Latest sample edition
             </button>
           )}
+          <button
+            type="button"
+            onClick={onOpenGenerator}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1B365D] dark:text-[#8EB2E6] hover:underline underline-offset-4 cursor-pointer whitespace-nowrap"
+          >
+            <RefreshCw className="w-3 h-3" aria-hidden="true" />
+            Generate New Edition
+          </button>
           <button
             type="button"
             onClick={onOpenArchive}
@@ -70,15 +83,33 @@ export function Masthead({
 
       <div className="masthead-rule text-[#141413] dark:text-[#D9D6CE]" aria-hidden="true" />
 
-      {/* Quiet sample disclaimer & utility ribbon */}
+      {/* Quiet transparency notice & utility ribbon */}
       <div className="pt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#52514C] dark:text-[#AEACA4]">
-        <p className="leading-relaxed">
-          <strong className="font-semibold text-[#141413] dark:text-[#EAE8E3]">
-            Preview notice:
-          </strong>{' '}
-          All news items in this edition are fictional sample stories written for layout and
-          testing purposes—not live current events.
-        </p>
+        {isGenerated ? (
+          <p className="leading-relaxed">
+            <strong className="font-semibold text-[#141413] dark:text-[#EAE8E3]">
+              Transparency notice:
+            </strong>{' '}
+            Generated {edition.generatedAt ? formatSavedTimestamp(edition.generatedAt) : 'recently'}{' '}
+            from {edition.collectedCount ?? 'verified'} public RSS items
+            {typeof edition.historySkippedCount === 'number' && edition.historySkippedCount > 0
+              ? ` (${edition.historySkippedCount} recent repeat${
+                  edition.historySkippedCount === 1 ? '' : 's'
+                } skipped)`
+              : ''}
+            . <em>What the source reported</em> reflects each linked publisher’s RSS item;{' '}
+            <em>AI-generated analysis</em> and <em>educational explanations</em> (lesson, word,
+            fact, and quiz) are AI-written.
+          </p>
+        ) : (
+          <p className="leading-relaxed">
+            <strong className="font-semibold text-[#141413] dark:text-[#EAE8E3]">
+              Preview notice:
+            </strong>{' '}
+            All news items in this edition are fictional sample stories written for layout and
+            testing purposes—not live current events.
+          </p>
+        )}
 
         <div className="flex items-center gap-4 shrink-0 no-print">
           <button

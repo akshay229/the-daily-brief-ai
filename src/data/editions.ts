@@ -25,6 +25,7 @@ export const FEEDBACK_NEW_TOPICS_OPTIONS = [
 export const SAMPLE_EDITIONS: Edition[] = [
   {
     id: 'edition-001',
+    editionType: 'sample',
     issueNumber: '001',
     dayOfWeek: 'Monday',
     dateLabel: 'December 28, 2026',
@@ -175,6 +176,7 @@ export const SAMPLE_EDITIONS: Edition[] = [
   },
   {
     id: 'edition-000',
+    editionType: 'sample',
     issueNumber: '000',
     dayOfWeek: 'Sunday',
     dateLabel: 'December 27, 2026',
