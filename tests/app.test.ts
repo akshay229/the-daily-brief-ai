@@ -1,0 +1,487 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { ArchiveView } from '../src/components/ArchiveView';
+import { BriefingSection } from '../src/components/BriefingSection';
+import { FeedbackSection } from '../src/components/FeedbackSection';
+import { Footer } from '../src/components/Footer';
+import { KnowledgeSection } from '../src/components/KnowledgeSection';
+import { Masthead } from '../src/components/Masthead';
+import { QuizSection } from '../src/components/QuizSection';
+import { TopBar } from '../src/components/TopBar';
+import { SAMPLE_EDITIONS } from '../src/data/editions';
+import {
+  calculateQuizScore,
+  filterEditions,
+  formatSavedTimestamp,
+} from '../src/utils/editions';
+import {
+  clearFeedbackEntries,
+  loadFeedbackEntries,
+  loadQuizResults,
+  loadReadEditions,
+  loadSavedStories,
+  loadStoredTheme,
+  resetAllLocalData,
+  saveFeedbackEntry,
+  saveQuizResult,
+  saveTheme,
+  toggleEditionRead,
+  toggleSavedStory,
+} from '../src/utils/storage';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+
+function createMockWindow(options?: {
+  throwOnGet?: boolean;
+  throwOnSet?: boolean;
+  prefersDark?: boolean;
+}) {
+  const store = new Map<string, string>();
+  const localStorage = {
+    getItem(key: string) {
+      if (options?.throwOnGet) throw new Error('Storage read blocked');
+      return store.has(key) ? (store.get(key) ?? null) : null;
+    },
+    setItem(key: string, value: string) {
+      if (options?.throwOnSet) throw new Error('Quota exceeded');
+      store.set(key, String(value));
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    clear() {
+      store.clear();
+    },
+  };
+
+  return {
+    store,
+    window: {
+      localStorage,
+      matchMedia: (query: string) => ({
+        matches: query.includes('dark') ? Boolean(options?.prefersDark) : false,
+      }),
+    },
+  };
+}
+
+describe('Edition sample data & asset integrity', () => {
+  it('contains a current edition and at least one previous sample edition', () => {
+    assert.ok(SAMPLE_EDITIONS.length >= 2);
+    assert.equal(SAMPLE_EDITIONS.filter((e) => e.isCurrent).length, 1);
+    assert.ok(SAMPLE_EDITIONS.some((e) => !e.isCurrent));
+  });
+
+  it('defines unique edition IDs, 3 stories, learning modules, and 3 valid quiz questions per edition', () => {
+    const editionIds = new Set<string>();
+    const storyIds = new Set<string>();
+    const questionIds = new Set<string>();
+
+    for (const edition of SAMPLE_EDITIONS) {
+      assert.ok(!editionIds.has(edition.id), `Duplicate edition ID: ${edition.id}`);
+      editionIds.add(edition.id);
+      assert.match(edition.sampleLabel.toLowerCase(), /sample/);
+      assert.equal(edition.stories.length, 3);
+      assert.equal(edition.stories.filter((s) => s.rank === 'lead').length, 1);
+      assert.equal(edition.quiz.length, 3);
+
+      for (const story of edition.stories) {
+        assert.ok(!storyIds.has(story.id), `Duplicate story ID: ${story.id}`);
+        storyIds.add(story.id);
+        assert.ok(story.headline.trim().length > 0);
+        assert.ok(story.summary.trim().length > 0);
+        assert.ok(story.whyItMatters.trim().length > 0);
+        assert.match(story.source.publication.toLowerCase(), /placeholder/);
+      }
+
+      assert.ok(edition.learningTopic.explanation.trim().length > 0);
+      assert.ok(edition.learningTopic.realWorldExample.trim().length > 0);
+      assert.ok(edition.learningTopic.keyTakeaway.trim().length > 0);
+      assert.ok(edition.wordOfTheDay.pronunciation.trim().length > 0);
+      assert.ok(edition.wordOfTheDay.meaning.trim().length > 0);
+      assert.ok(edition.wordOfTheDay.exampleSentence.trim().length > 0);
+      assert.ok(edition.didYouKnow.fact.trim().length > 0);
+      assert.ok(edition.didYouKnow.explanation.trim().length > 0);
+
+      for (const q of edition.quiz) {
+        assert.ok(!questionIds.has(q.id), `Duplicate question ID: ${q.id}`);
+        questionIds.add(q.id);
+        assert.ok(q.options.length >= 3);
+        assert.equal(new Set(q.options).size, q.options.length);
+        assert.ok(q.correctIndex >= 0 && q.correctIndex < q.options.length);
+        assert.ok(q.explanation.trim().length > 0);
+      }
+    }
+  });
+
+  it('references only local image files that exist and are non-empty on disk', () => {
+    for (const edition of SAMPLE_EDITIONS) {
+      const urls = [
+        ...edition.stories.map((s) => s.imageUrl),
+        edition.learningTopic.imageUrl,
+      ].filter((u): u is string => Boolean(u));
+
+      for (const url of urls) {
+        assert.ok(url.startsWith('/src/assets/images/'), `Unexpected image path: ${url}`);
+        const diskPath = path.join(ROOT, url.slice(1));
+        assert.ok(fs.existsSync(diskPath), `Missing image asset: ${diskPath}`);
+        assert.ok(fs.statSync(diskPath).size > 0, `Empty image asset: ${diskPath}`);
+      }
+    }
+  });
+});
+
+describe('Quiz scoring helper', () => {
+  it('calculates partial, perfect, mixed, and zero scores accurately', () => {
+    for (const edition of SAMPLE_EDITIONS) {
+      const [q1, q2, q3] = edition.quiz;
+
+      const partial = calculateQuizScore(edition.quiz, { [q1.id]: q1.correctIndex });
+      assert.equal(partial.answeredCount, 1);
+      assert.equal(partial.allAnswered, false);
+      assert.equal(partial.score, 1);
+
+      const perfect = calculateQuizScore(edition.quiz, {
+        [q1.id]: q1.correctIndex,
+        [q2.id]: q2.correctIndex,
+        [q3.id]: q3.correctIndex,
+      });
+      assert.equal(perfect.allAnswered, true);
+      assert.equal(perfect.score, 3);
+      assert.equal(perfect.total, 3);
+
+      const wrongIdx = (idx: number) => (idx === 0 ? 1 : 0);
+      const mixed = calculateQuizScore(edition.quiz, {
+        [q1.id]: q1.correctIndex,
+        [q2.id]: wrongIdx(q2.correctIndex),
+        [q3.id]: q3.correctIndex,
+      });
+      assert.equal(mixed.allAnswered, true);
+      assert.equal(mixed.score, 2);
+
+      const zero = calculateQuizScore(edition.quiz, {
+        [q1.id]: wrongIdx(q1.correctIndex),
+        [q2.id]: wrongIdx(q2.correctIndex),
+        [q3.id]: wrongIdx(q3.correctIndex),
+      });
+      assert.equal(zero.allAnswered, true);
+      assert.equal(zero.score, 0);
+
+      const outOfBounds = calculateQuizScore(edition.quiz, {
+        [q1.id]: 99,
+        [q2.id]: -1,
+      });
+      assert.equal(outOfBounds.answeredCount, 0);
+      assert.equal(outOfBounds.allAnswered, false);
+      assert.equal(outOfBounds.score, 0);
+    }
+  });
+});
+
+describe('Archive search & read/unread filters', () => {
+  it('filters correctly by read and unread status', () => {
+    const noneRead = filterEditions(SAMPLE_EDITIONS, [], 'read', '');
+    assert.equal(noneRead.length, 0);
+
+    const allUnread = filterEditions(SAMPLE_EDITIONS, [], 'unread', '');
+    assert.equal(allUnread.length, SAMPLE_EDITIONS.length);
+
+    const firstRead = filterEditions(SAMPLE_EDITIONS, ['edition-001'], 'read', '');
+    assert.deepEqual(
+      firstRead.map((e) => e.id),
+      ['edition-001']
+    );
+
+    const remainingUnread = filterEditions(SAMPLE_EDITIONS, ['edition-001'], 'unread', '');
+    assert.deepEqual(
+      remainingUnread.map((e) => e.id),
+      ['edition-000']
+    );
+  });
+
+  it('matches headlines, categories, days, labels, words, and fun facts', () => {
+    assert.deepEqual(
+      filterEditions(SAMPLE_EDITIONS, [], 'all', 'ferries').map((e) => e.id),
+      ['edition-001']
+    );
+    assert.deepEqual(
+      filterEditions(SAMPLE_EDITIONS, [], 'all', 'sunday').map((e) => e.id),
+      ['edition-000']
+    );
+    assert.deepEqual(
+      filterEditions(SAMPLE_EDITIONS, [], 'all', 'equanimity').map((e) => e.id),
+      ['edition-000']
+    );
+    assert.deepEqual(
+      filterEditions(SAMPLE_EDITIONS, [], 'all', 'knots').map((e) => e.id),
+      ['edition-000']
+    );
+    assert.deepEqual(
+      filterEditions(SAMPLE_EDITIONS, [], 'all', 'decision making').map((e) => e.id),
+      ['edition-000']
+    );
+    assert.deepEqual(
+      filterEditions(SAMPLE_EDITIONS, [], 'all', 'previous').map((e) => e.id),
+      ['edition-000']
+    );
+    assert.equal(
+      filterEditions(SAMPLE_EDITIONS, [], 'all', 'nonexistent-keyword-xyz').length,
+      0
+    );
+  });
+});
+
+describe('Local storage persistence & resilience', () => {
+  const originalWindow = (globalThis as Record<string, unknown>).window;
+
+  beforeEach(() => {
+    const mock = createMockWindow();
+    (globalThis as Record<string, unknown>).window = mock.window;
+  });
+
+  afterEach(() => {
+    (globalThis as Record<string, unknown>).window = originalWindow;
+  });
+
+  it('persists light and dark theme choices across simulated reloads', () => {
+    assert.equal(loadStoredTheme(), 'light');
+    saveTheme('dark');
+    assert.equal(loadStoredTheme(), 'dark');
+    saveTheme('light');
+    assert.equal(loadStoredTheme(), 'light');
+  });
+
+  it('respects OS dark preference when no explicit theme is stored', () => {
+    const mock = createMockWindow({ prefersDark: true });
+    (globalThis as Record<string, unknown>).window = mock.window;
+    assert.equal(loadStoredTheme(), 'dark');
+  });
+
+  it('persists feedback entries, caps history, and clears cleanly', () => {
+    const saved = saveFeedbackEntry({
+      id: 'fb-1',
+      editionId: 'edition-001',
+      editionDateLabel: 'December 28, 2026',
+      submittedAt: '2026-12-28T09:00:00.000Z',
+      moreOf: ['World & Policy'],
+      lessOf: [],
+      newTopics: ['Philosophy & Ethics'],
+      customNote: 'Loved the reading pace.',
+    });
+
+    assert.equal(saved.ok, true);
+    const reloaded = loadFeedbackEntries();
+    assert.equal(reloaded.ok, true);
+    assert.equal(reloaded.data.length, 1);
+    assert.equal(reloaded.data[0].customNote, 'Loved the reading pace.');
+
+    const cleared = clearFeedbackEntries();
+    assert.equal(cleared.ok, true);
+    assert.equal(loadFeedbackEntries().data.length, 0);
+  });
+
+  it('handles corrupted localStorage JSON and write failures without throwing', () => {
+    const win = (globalThis as Record<string, unknown>).window as {
+      localStorage: Storage;
+    };
+    win.localStorage.setItem('tdb_feedback_entries_v1', '{invalid-json');
+    const badRead = loadFeedbackEntries();
+    assert.equal(badRead.ok, false);
+    assert.deepEqual(badRead.data, []);
+
+    const blocked = createMockWindow({ throwOnSet: true });
+    (globalThis as Record<string, unknown>).window = blocked.window;
+    const failedSave = saveFeedbackEntry({
+      id: 'fb-2',
+      editionId: 'edition-001',
+      editionDateLabel: 'December 28, 2026',
+      submittedAt: new Date().toISOString(),
+      moreOf: ['Interactive Quizzes'],
+      lessOf: [],
+      newTopics: [],
+      customNote: '',
+    });
+    assert.equal(failedSave.ok, false);
+    assert.ok(failedSave.error);
+  });
+
+  it('toggles read editions, saved stories, quiz results, and resets data while keeping theme', () => {
+    saveTheme('dark');
+    assert.deepEqual(toggleEditionRead('edition-001', true), ['edition-001']);
+    assert.deepEqual(loadReadEditions(), ['edition-001']);
+    assert.deepEqual(toggleEditionRead('edition-001', false), []);
+
+    const ref = {
+      storyId: 'e1-story-1',
+      editionId: 'edition-001',
+      headline: 'Harbor Towns Pilot Swappable Sodium-Ion Battery Packs for Commuter Ferries',
+      category: 'Energy & Transit',
+      editionDateLabel: 'December 28, 2026',
+      savedAt: '2026-12-28T09:00:00.000Z',
+    };
+    assert.equal(toggleSavedStory(ref).length, 1);
+    assert.equal(loadSavedStories().length, 1);
+    assert.equal(toggleSavedStory(ref).length, 0);
+
+    saveQuizResult({
+      editionId: 'edition-001',
+      score: 3,
+      total: 3,
+      selectedAnswers: { 'e1-q1': 1, 'e1-q2': 2, 'e1-q3': 1 },
+      completedAt: '2026-12-28T09:05:00.000Z',
+    });
+    assert.equal(loadQuizResults()['edition-001'].score, 3);
+
+    toggleEditionRead('edition-000', true);
+    assert.equal(resetAllLocalData(), true);
+    assert.deepEqual(loadReadEditions(), []);
+    assert.deepEqual(loadSavedStories(), []);
+    assert.deepEqual(loadQuizResults(), {});
+    assert.equal(loadStoredTheme(), 'dark');
+  });
+});
+
+describe('Timestamp formatting helper', () => {
+  it('formats valid ISO strings and falls back safely for malformed inputs', () => {
+    assert.notEqual(formatSavedTimestamp('2026-12-28T09:00:00.000Z'), 'earlier');
+    assert.equal(formatSavedTimestamp('not-a-date'), 'earlier');
+  });
+});
+
+describe('Component SSR smoke checks', () => {
+  it('renders both sample editions and all required sections without errors', () => {
+    const noop = () => {};
+
+    for (const edition of SAMPLE_EDITIONS) {
+      const html = renderToStaticMarkup(
+        React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(TopBar, {
+            theme: 'light',
+            onToggleTheme: noop,
+            activeView: 'edition',
+            onNavigateSection: noop,
+            onOpenArchive: noop,
+            onOpenLatest: noop,
+            readingProgress: 0.4,
+          }),
+          React.createElement(Masthead, {
+            edition,
+            isRead: false,
+            onToggleRead: noop,
+            onReturnToCurrent: noop,
+            onOpenArchive: noop,
+          }),
+          React.createElement(BriefingSection, {
+            stories: edition.stories,
+            savedStories: [],
+            onToggleSaveStory: noop,
+            onInspectSource: noop,
+          }),
+          React.createElement(KnowledgeSection, {
+            learningTopic: edition.learningTopic,
+            wordOfTheDay: edition.wordOfTheDay,
+            didYouKnow: edition.didYouKnow,
+          }),
+          React.createElement(QuizSection, {
+            editionId: edition.id,
+            questions: edition.quiz,
+            onSaveResult: noop,
+          }),
+          React.createElement(FeedbackSection, {
+            editionId: edition.id,
+            editionDateLabel: edition.dateLabel,
+            savedEntries: [],
+            onSubmitFeedback: () => ({ ok: true }),
+            onClearFeedback: noop,
+          }),
+          React.createElement(Footer, {
+            onOpenLatest: noop,
+            onOpenArchive: noop,
+            onResetLocalData: noop,
+          })
+        )
+      );
+
+      assert.ok(html.includes('id="briefing"'));
+      assert.ok(html.includes('id="learn"'));
+      assert.ok(html.includes('id="quiz"'));
+      assert.ok(html.includes('id="feedback"'));
+      assert.ok(html.includes('Listen'));
+      assert.ok(html.includes('Print'));
+      assert.ok(html.includes('Mark edition read'));
+      assert.ok(html.includes('What would you like to see more of?'));
+      assert.ok(html.includes('What would you like to see less of?'));
+      assert.ok(html.includes('What new topics would you like to learn about?'));
+      assert.ok(html.includes(edition.wordOfTheDay.word));
+      assert.ok(html.includes(edition.learningTopic.title));
+      assert.ok(html.includes(edition.didYouKnow.title));
+      for (const story of edition.stories) {
+        assert.ok(html.includes(story.headline));
+      }
+      assert.equal((html.match(/role="radiogroup"/g) ?? []).length, 3);
+      assert.ok(!html.includes('https://images.unsplash.com'));
+      assert.ok(!html.includes('picsum.photos'));
+    }
+  });
+
+  it('renders submitted quiz explanations and score summary', () => {
+    const edition = SAMPLE_EDITIONS[0];
+    const html = renderToStaticMarkup(
+      React.createElement(QuizSection, {
+        editionId: edition.id,
+        questions: edition.quiz,
+        savedResult: {
+          editionId: edition.id,
+          score: 2,
+          total: 3,
+          selectedAnswers: {
+            'e1-q1': 1,
+            'e1-q2': 0,
+            'e1-q3': 1,
+          },
+          completedAt: '2026-12-28T10:00:00.000Z',
+        },
+        onSaveResult: () => {},
+      })
+    );
+
+    assert.ok(html.includes('2 / 3 correct'));
+    assert.ok(html.includes('Retake quiz'));
+    for (const q of edition.quiz) {
+      assert.ok(html.includes(q.explanation));
+    }
+  });
+
+  it('renders ArchiveView with read badge and quiz score for marked editions', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(ArchiveView, {
+        editions: SAMPLE_EDITIONS,
+        activeEditionId: 'edition-001',
+        readEditionIds: ['edition-001'],
+        savedStories: [],
+        quizResults: {
+          'edition-001': {
+            editionId: 'edition-001',
+            score: 3,
+            total: 3,
+            selectedAnswers: { 'e1-q1': 1, 'e1-q2': 2, 'e1-q3': 1 },
+            completedAt: '2026-12-28T10:00:00.000Z',
+          },
+        },
+        onSelectEdition: () => {},
+        onRemoveSavedStory: () => {},
+      })
+    );
+
+    assert.ok(html.includes('Issue No. 001'));
+    assert.ok(html.includes('Issue No. 000'));
+    assert.ok(html.includes('Quiz 3/3'));
+    assert.ok(html.includes('>Read<'));
+  });
+});

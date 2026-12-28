@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>The Daily Brief AI — A Ten-Minute Daily Newspaper</title>
+    <meta
+      name="description"
+      content="A calm, 10-minute daily digital newspaper designed to help readers stay informed, build lasting knowledge, and practice independent thinking."
+    />
+    <meta property="og:title" content="The Daily Brief AI" />
+    <meta
+      property="og:description"
+      content="A calm, 10-minute daily digital newspaper designed to help readers stay informed, build lasting knowledge, and practice independent thinking."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400..700;1,9..144,400..600&family=Public+Sans:ital,wght@0,400..700;1,400..500&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var stored = localStorage.getItem('tdb_theme');
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          if (stored === 'dark' || (!stored && prefersDark)) {
+            document.documentElement.classList.add('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-[#FAFAF7] text-[#141413] dark:bg-[#111214] dark:text-[#EAE8E3] antialiased selection:bg-[#1B365D]/15 selection:text-[#141413] dark:selection:bg-[#8EB2E6]/25 dark:selection:text-[#FAF9F5]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

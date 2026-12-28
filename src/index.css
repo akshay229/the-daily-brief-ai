@@ -1,0 +1,102 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-serif: "Fraunces", Georgia, "Times New Roman", serif;
+  --font-sans: "Public Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --color-paper: #FAFAF7;
+  --color-paper-elevated: #FFFFFF;
+  --color-ink: #141413;
+  --color-ink-muted: #52514C;
+  --color-rule: #E2E0D8;
+  --color-lapis: #1B365D;
+  --color-lapis-dark: #8EB2E6;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-serif);
+    font-optical-sizing: auto;
+    text-wrap: balance;
+  }
+
+  /* Optical compensation for light ink on dark broadsheet paper */
+  .dark body {
+    letter-spacing: 0.006em;
+  }
+
+  :focus-visible {
+    outline: 2px solid #1B365D;
+    outline-offset: 2px;
+  }
+
+  .dark :focus-visible {
+    outline-color: #8EB2E6;
+  }
+}
+
+/* Broadsheet double hairline rule */
+.masthead-rule {
+  border-top: 2px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  height: 6px;
+}
+
+/* Classical drop cap for the editorial essay opening */
+.editorial-dropcap::first-letter {
+  font-family: var(--font-serif);
+  font-size: 3.6rem;
+  font-weight: 600;
+  float: left;
+  line-height: 0.82;
+  padding-right: 0.65rem;
+  padding-top: 0.25rem;
+  color: #1B365D;
+}
+
+.dark .editorial-dropcap::first-letter {
+  color: #8EB2E6;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+@media print {
+  header,
+  .no-print {
+    display: none !important;
+  }
+
+  body {
+    background: #FFFFFF !important;
+    color: #000000 !important;
+  }
+
+  main {
+    max-width: 100% !important;
+    padding: 0 !important;
+  }
+}

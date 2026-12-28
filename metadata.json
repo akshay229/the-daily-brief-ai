@@ -1,0 +1,6 @@
+{
+  "name": "The Daily Brief AI",
+  "description": "A calm, 10-minute daily digital newspaper designed to help readers stay informed, build lasting knowledge, and practice independent thinking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
