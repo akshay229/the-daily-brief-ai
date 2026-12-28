@@ -71,7 +71,7 @@ export function QuizSection({
     <section
       id="quiz"
       aria-labelledby="quiz-heading"
-      className="py-12 sm:py-16 border-b border-[#E2E0D8] dark:border-[#262A30] scroll-mt-16"
+      className="py-12 sm:py-16 scroll-mt-16"
     >
       <div className="max-w-3xl">
         <div className="flex flex-wrap items-baseline justify-between gap-2 pb-6 border-b border-[#E2E0D8] dark:border-[#262A30]">

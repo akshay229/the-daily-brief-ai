@@ -94,6 +94,7 @@ export interface Edition {
   sourcesSummary?: EditionSourceSummary[];
   collectedCount?: number;
   duplicatesRemoved?: number;
+  eventsMergedCount?: number;
   historySkippedCount?: number;
   stories: NewsStory[];
   learningTopic: LearningTopic;
@@ -106,6 +107,8 @@ export interface ContentHistoryPayload {
   stories: Array<{
     canonicalUrl: string;
     normalizedHeadline: string;
+    eventEntities?: string[];
+    summaryExcerpt?: string;
     generatedAt: string;
   }>;
   learningTopics: Array<{
@@ -167,18 +170,9 @@ export interface GenerationApiResponse {
   sourcesSummary: EditionSourceSummary[];
   collectedCount: number;
   duplicatesRemoved: number;
+  eventsMergedCount?: number;
   historySkippedCount?: number;
-}
-
-export interface FeedbackEntry {
-  id: string;
-  editionId: string;
-  editionDateLabel: string;
-  submittedAt: string;
-  moreOf: string[];
-  lessOf: string[];
-  newTopics: string[];
-  customNote: string;
+  offTopicSkippedCount?: number;
 }
 
 export interface SavedQuizResult {

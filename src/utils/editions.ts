@@ -188,6 +188,7 @@ export function mapGeneratedResponseToEdition(
     sourcesSummary: payload.sourcesSummary,
     collectedCount: payload.collectedCount,
     duplicatesRemoved: payload.duplicatesRemoved,
+    eventsMergedCount: payload.eventsMergedCount,
     historySkippedCount: payload.historySkippedCount,
     stories,
     learningTopic: payload.edition.learningTopic,

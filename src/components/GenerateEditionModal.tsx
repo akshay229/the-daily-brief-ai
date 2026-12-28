@@ -2,7 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Loader2, RefreshCw, X } from 'lucide-react';
 import type { GenerationApiResponse, RssSourceInfo } from '../types/edition';
 import { REPETITION_WINDOWS_DAYS } from '../utils/history';
-import { loadContentHistory } from '../utils/storage';
+import {
+  loadContentHistory,
+  loadSelectedSourceIds,
+  resolveEffectiveSelectedSourceIds,
+  saveSelectedSourceIds,
+} from '../utils/storage';
 
 interface GenerateEditionModalProps {
   open: boolean;
@@ -16,6 +21,9 @@ export function GenerateEditionModal({
   onEditionGenerated,
 }: GenerateEditionModalProps) {
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   const [sources, setSources] = useState<RssSourceInfo[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [geminiConfigured, setGeminiConfigured] = useState<boolean>(true);
@@ -26,6 +34,7 @@ export function GenerateEditionModal({
     Array<{ name: string; succeeded: boolean; itemCount: number; error?: string }>
   >([]);
 
+  // Load configured sources and restore persisted feed selection ONLY when opening the modal
   useEffect(() => {
     if (!open) return;
 
@@ -52,8 +61,11 @@ export function GenerateEditionModal({
       })
       .then((data) => {
         if (cancelled) return;
+        const enabledIds = data.sources.filter((s) => s.enabled).map((s) => s.id);
+        const savedIds = loadSelectedSourceIds();
+        const effectiveIds = resolveEffectiveSelectedSourceIds(enabledIds, savedIds);
         setSources(data.sources);
-        setSelectedIds(data.sources.filter((s) => s.enabled).map((s) => s.id));
+        setSelectedIds(effectiveIds);
         setGeminiConfigured(Boolean(data.geminiConfigured));
       })
       .catch((err) => {
@@ -68,36 +80,56 @@ export function GenerateEditionModal({
         if (!cancelled) setLoadingSources(false);
       });
 
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !generating) {
-        onClose();
-      }
-    };
-    document.addEventListener('keydown', handleKeyDown);
-
     return () => {
       cancelled = true;
-      document.removeEventListener('keydown', handleKeyDown);
       document.body.style.overflow = previousOverflow;
       previouslyFocused?.focus();
     };
-  }, [open, generating, onClose]);
+  }, [open]);
+
+  // Separate Escape handler so `generating` state transitions never re-fetch or reset selections
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !generating) {
+        onCloseRef.current();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [open, generating]);
 
   if (!open) return null;
 
+  const enabledSourceIdSet = new Set(sources.filter((s) => s.enabled).map((s) => s.id));
+  const effectiveSelectedIds = Array.from(
+    new Set(selectedIds.filter((id) => enabledSourceIdSet.has(id)))
+  );
+
   const toggleSource = (id: string) => {
+    if (generating || !enabledSourceIdSet.has(id)) return;
     setError('');
-    setSelectedIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
+    setSelectedIds((prev) => {
+      const base = prev.filter((item) => enabledSourceIdSet.has(item));
+      const next = base.includes(id)
+        ? base.filter((item) => item !== id)
+        : [...base, id];
+      saveSelectedSourceIds(next);
+      return next;
+    });
   };
 
   const handleGenerate = async () => {
-    if (selectedIds.length === 0) {
+    const idsToFetch = [...effectiveSelectedIds];
+    if (idsToFetch.length === 0) {
       setError('Select at least one enabled public RSS source first.');
       return;
     }
 
+    // Ensure the latest explicit selection is persisted before starting generation
+    saveSelectedSourceIds(idsToFetch);
     setGenerating(true);
     setError('');
     setSourceDiagnostics([]);
@@ -107,7 +139,7 @@ export function GenerateEditionModal({
       const response = await fetch('/api/editions/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sourceIds: selectedIds, contentHistory }),
+        body: JSON.stringify({ sourceIds: idsToFetch, contentHistory }),
       });
 
       const data = (await response.json()) as Partial<GenerationApiResponse> & {
@@ -185,9 +217,10 @@ export function GenerateEditionModal({
 
         <p className="mt-4 text-sm leading-relaxed text-[#45443F] dark:text-[#C5C3BC]">
           Fetches headlines, publication dates, original URLs, and brief excerpts from the selected
-          public RSS feeds on the server, then synthesizes three grounded briefings, one lesson, a
-          vocabulary word, one fact, and a three-question quiz. Existing sample editions are never
-          modified or deleted.
+          public AI and technology RSS feeds on the server, filters out unrelated general news,
+          and synthesizes three grounded briefings, one AI/tech/critical-thinking lesson, a
+          vocabulary word, one fact, and a three-question quiz. Existing sample editions are kept
+          as a fallback preview.
         </p>
 
         {!geminiConfigured && !loadingSources && (
@@ -209,7 +242,7 @@ export function GenerateEditionModal({
               Configured public RSS feeds
             </h3>
             <span className="text-xs text-[#63615B] dark:text-[#9E9C94] tabular-nums">
-              {selectedIds.length} selected
+              {effectiveSelectedIds.length} selected
             </span>
           </div>
 
@@ -225,7 +258,7 @@ export function GenerateEditionModal({
           ) : (
             <ul className="divide-y divide-[#ECEAE2] dark:divide-[#242830]">
               {sources.map((src) => {
-                const checked = selectedIds.includes(src.id);
+                const checked = effectiveSelectedIds.includes(src.id);
                 return (
                   <li key={src.id} className="py-3.5">
                     <label
@@ -304,7 +337,9 @@ export function GenerateEditionModal({
 
           <button
             type="button"
-            disabled={generating || loadingSources || selectedIds.length === 0 || !geminiConfigured}
+            disabled={
+              generating || loadingSources || effectiveSelectedIds.length === 0 || !geminiConfigured
+            }
             onClick={handleGenerate}
             className="inline-flex items-center gap-2 px-5 py-2 text-xs font-medium text-[#FAFAF7] dark:text-[#111214] bg-[#1B365D] dark:bg-[#8EB2E6] rounded-sm hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-opacity cursor-pointer min-h-[40px]"
           >

@@ -6,6 +6,7 @@ import {
   pruneContentHistory,
 } from '../src/utils/history.ts';
 import type { ContentHistoryPayload } from '../src/types/edition.ts';
+import { isArticleSameEventAsHistoryEntry } from './events.ts';
 import type { CollectedArticle } from './types.ts';
 
 const MAX_STRING_LEN = 260;
@@ -49,8 +50,21 @@ export function sanitizeContentHistory(
       const rawHeadline = cleanString(rec.normalizedHeadline, 260) ?? '';
       const canonicalUrl = rawUrl ? canonicalizeStoryUrl(rawUrl) : '';
       const normalizedHeadline = rawHeadline ? normalizePhrase(rawHeadline) : '';
+      const summaryExcerpt = cleanString(rec.summaryExcerpt, 240) ?? undefined;
+      const eventEntities = Array.isArray(rec.eventEntities)
+        ? rec.eventEntities
+            .map((e) => cleanString(e, 40)?.toLowerCase().replace(/[^a-z0-9]/g, '') ?? '')
+            .filter((e) => e.length >= 2)
+            .slice(0, 16)
+        : undefined;
       if (!canonicalUrl && !normalizedHeadline) continue;
-      result.stories.push({ canonicalUrl, normalizedHeadline, generatedAt });
+      result.stories.push({
+        canonicalUrl,
+        normalizedHeadline,
+        eventEntities: eventEntities && eventEntities.length > 0 ? eventEntities : undefined,
+        summaryExcerpt,
+        generatedAt,
+      });
     }
   }
 
@@ -116,19 +130,15 @@ export function filterRecentDuplicateArticles(
     return { freshArticles: articles, skippedCount: 0 };
   }
 
-  const recentUrls = new Set(recentStories.map((s) => s.canonicalUrl).filter(Boolean));
-  const recentHeadlines = recentStories.map((s) => s.normalizedHeadline).filter(Boolean);
-
   const freshArticles: CollectedArticle[] = [];
   let skippedCount = 0;
 
   for (const article of articles) {
-    const urlMatch = recentUrls.has(article.canonicalUrl);
-    const headlineMatch = recentHeadlines.some((prevHeadline) =>
-      arePhrasesSubstantiallySimilar(article.headline, prevHeadline, 0.72, 0.85)
+    const isDuplicate = recentStories.some((prevStory) =>
+      isArticleSameEventAsHistoryEntry(article, prevStory)
     );
 
-    if (urlMatch || headlineMatch) {
+    if (isDuplicate) {
       skippedCount += 1;
       continue;
     }
@@ -151,7 +161,12 @@ export interface RepetitionViolation {
  */
 export function findRepetitionViolations(
   candidate: {
-    stories: Array<{ sourceUrl: string; headline: string; originalHeadline: string }>;
+    stories: Array<{
+      sourceUrl: string;
+      headline: string;
+      originalHeadline: string;
+      description?: string;
+    }>;
     learningTopic: { title: string };
     wordOfTheDay: { word: string };
     didYouKnow: { title: string; fact: string };
@@ -165,11 +180,20 @@ export function findRepetitionViolations(
 
   for (const story of candidate.stories) {
     const canonical = canonicalizeStoryUrl(story.sourceUrl);
-    const matchedStory = recent.stories.find(
-      (prev) =>
-        (prev.canonicalUrl && prev.canonicalUrl === canonical) ||
-        (prev.normalizedHeadline &&
-          arePhrasesSubstantiallySimilar(story.originalHeadline, prev.normalizedHeadline, 0.72, 0.85))
+    const syntheticArticle: CollectedArticle = {
+      id: canonical,
+      sourceId: 'validation',
+      publisher: '',
+      sourceName: '',
+      category: '',
+      headline: story.originalHeadline,
+      description: story.description ?? '',
+      url: story.sourceUrl,
+      canonicalUrl: canonical,
+      publishedAt: null,
+    };
+    const matchedStory = recent.stories.find((prev) =>
+      isArticleSameEventAsHistoryEntry(syntheticArticle, prev)
     );
     if (matchedStory) {
       violations.push({

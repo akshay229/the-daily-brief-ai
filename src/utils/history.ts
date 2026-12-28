@@ -112,6 +112,47 @@ export function canonicalizeStoryUrl(rawUrl: string): string {
   }
 }
 
+const GENERIC_CLIENT_CAPS = new Set([
+  'The', 'A', 'An', 'And', 'Or', 'But', 'If', 'In', 'On', 'At', 'To', 'For', 'Of', 'By',
+  'From', 'With', 'Over', 'Under', 'After', 'Before', 'Amid', 'Into', 'About', 'As', 'Is',
+  'Are', 'Was', 'Were', 'New', 'Latest', 'Report', 'How', 'Why', 'What', 'When', 'Where',
+  'Who', 'AI', 'IT', 'VR', 'AR', 'OS', 'TV', 'PC', 'CEO', 'CTO', 'API', 'Tech', 'First',
+  'Global', 'World', 'Says', 'Said', 'Launches', 'Releases', 'Unveils', 'Reveals',
+  'Announces', 'Artificial', 'Intelligence', 'Machine', 'Learning', 'Software', 'Model',
+  'Models', 'Chip', 'Chips', 'Robot', 'Robots', 'Robotics',
+]);
+
+/**
+ * Browser-safe entity extractor for storing compact cross-edition event fingerprints.
+ */
+export function extractCompactEventEntities(text: string): string[] {
+  const entities = new Set<string>();
+  const cleaned = text.replace(/['’]s\b/g, '').replace(/[“”"‘’()[\],;:!?]/g, ' ');
+  for (const raw of cleaned.split(/\s+/)) {
+    const trimmed = raw.replace(/^\.+|\.+$/g, '');
+    if (!trimmed || trimmed.length < 2) continue;
+    if (/[A-Za-z]/.test(trimmed) && /\d/.test(trimmed) && trimmed.length <= 14) {
+      entities.add(trimmed.toLowerCase().replace(/[^a-z0-9]/g, ''));
+      continue;
+    }
+    const alphaOnly = trimmed.replace(/[^A-Za-z]/g, '');
+    if (alphaOnly.length >= 2 && alphaOnly.length <= 6 && alphaOnly === alphaOnly.toUpperCase()) {
+      if (!GENERIC_CLIENT_CAPS.has(alphaOnly)) entities.add(alphaOnly.toLowerCase());
+      continue;
+    }
+    if (/^[A-Z][a-zA-Z0-9-]*$/.test(trimmed) && alphaOnly.length >= 3) {
+      if (!GENERIC_CLIENT_CAPS.has(alphaOnly) && !STOPWORDS.has(alphaOnly.toLowerCase())) {
+        entities.add(alphaOnly.toLowerCase());
+      }
+      continue;
+    }
+    if (/[a-z][A-Z]/.test(trimmed) && alphaOnly.length >= 3) {
+      entities.add(alphaOnly.toLowerCase());
+    }
+  }
+  return Array.from(entities).slice(0, 16);
+}
+
 export function normalizePhrase(text: string): string {
   return text
     .toLowerCase()
@@ -233,6 +274,10 @@ export function appendEditionToHistory(
     const canonicalUrl = rawUrl ? canonicalizeStoryUrl(rawUrl) : '';
     const headlineToTrack = story.originalHeadline ?? story.headline;
     const normalizedHeadline = normalizePhrase(headlineToTrack);
+    const eventEntities = extractCompactEventEntities(
+      `${headlineToTrack}. ${story.summary ?? ''}`
+    );
+    const summaryExcerpt = (story.summary ?? '').trim().slice(0, 220);
 
     const exists = next.stories.some(
       (existing) =>
@@ -243,6 +288,8 @@ export function appendEditionToHistory(
       next.stories.unshift({
         canonicalUrl,
         normalizedHeadline,
+        eventEntities: eventEntities.length > 0 ? eventEntities : undefined,
+        summaryExcerpt: summaryExcerpt || undefined,
         generatedAt,
       });
     }

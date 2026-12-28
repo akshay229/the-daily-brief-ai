@@ -2,10 +2,12 @@ import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
+import { clusterArticlesByEvent } from './server/events.ts';
 import { GenerationError, generateEditionFromArticles } from './server/generator.ts';
 import { filterRecentDuplicateArticles, sanitizeContentHistory } from './server/history.ts';
 import { collectNewsFromSources } from './server/rss.ts';
-import { loadConfiguredSources } from './server/sources.ts';
+import { loadConfiguredSources, resolveSelectedSources } from './server/sources.ts';
+import { filterAiTechArticles } from './server/topic.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const isProduction = process.env.NODE_ENV === 'production';
@@ -58,31 +60,18 @@ function buildApp() {
     }
 
     const allSources = loadConfiguredSources();
-    const enabledSources = allSources.filter((s) => s.enabled);
 
-    // Optional sourceIds filter validated strictly against configured allowlist (no arbitrary URLs)
-    let selectedSources = enabledSources;
+    // Strictly validate sourceIds against configured allowlist; never fall back to all feeds
     const requestedIds = (req.body as { sourceIds?: unknown } | undefined)?.sourceIds;
-    if (requestedIds !== undefined) {
-      if (!Array.isArray(requestedIds) || !requestedIds.every((id) => typeof id === 'string')) {
-        res.status(400).json({
-          error: 'Invalid sourceIds format. Expected an array of configured source IDs.',
-          code: 'INVALID_SOURCE_FILTER',
-        });
-        return;
-      }
-
-      const idSet = new Set(requestedIds);
-      selectedSources = enabledSources.filter((s) => idSet.has(s.id));
-    }
-
-    if (selectedSources.length === 0) {
-      res.status(400).json({
-        error: 'Select at least one enabled public RSS source to generate an edition.',
-        code: 'NO_SOURCES_SELECTED',
+    const selection = resolveSelectedSources(allSources, requestedIds);
+    if (!selection.ok) {
+      res.status(selection.statusCode).json({
+        error: selection.error,
+        code: selection.code,
       });
       return;
     }
+    const selectedSources = selection.sources;
 
     // Sanitize client-provided history strictly for repetition avoidance (never trusted as news data)
     const contentHistory = sanitizeContentHistory(
@@ -104,16 +93,48 @@ function buildApp() {
         return;
       }
 
+      const { relevantArticles, offTopicSkippedCount } = filterAiTechArticles(
+        collection.articles
+      );
+
+      if (relevantArticles.length < 3) {
+        res.status(422).json({
+          error: `Only ${relevantArticles.length} AI and technology article(s) were found after filtering out ${offTopicSkippedCount} unrelated general-news item(s). At least 3 relevant AI/tech articles are required—no unrelated or fictional stories were added.`,
+          code: 'INSUFFICIENT_TECH_ARTICLES',
+          diagnostics: collection.diagnostics,
+          duplicatesRemoved: collection.duplicatesRemoved,
+          offTopicSkippedCount,
+        });
+        return;
+      }
+
+      const { representatives: uniqueEventArticles, eventsMergedCount } =
+        clusterArticlesByEvent(relevantArticles);
+
+      if (uniqueEventArticles.length < 3) {
+        res.status(422).json({
+          error: `Only ${uniqueEventArticles.length} distinct AI & technology event(s) remained after grouping ${eventsMergedCount} overlapping report(s) across publishers. At least 3 genuinely different developments are required—no repetitive or unrelated stories were added.`,
+          code: 'INSUFFICIENT_UNIQUE_EVENTS',
+          diagnostics: collection.diagnostics,
+          duplicatesRemoved: collection.duplicatesRemoved,
+          offTopicSkippedCount,
+          eventsMergedCount,
+        });
+        return;
+      }
+
       const { freshArticles, skippedCount: historySkippedCount } =
-        filterRecentDuplicateArticles(collection.articles, contentHistory);
+        filterRecentDuplicateArticles(uniqueEventArticles, contentHistory);
 
       if (freshArticles.length < 3) {
         res.status(422).json({
-          error: `Only ${freshArticles.length} fresh article(s) remained after excluding ${historySkippedCount} story(ies) already covered in the last 14 days. Enable additional feeds or wait for new stories rather than generating a repetitive edition.`,
-          code: 'INSUFFICIENT_FRESH_ARTICLES',
+          error: `Only ${freshArticles.length} fresh, distinct AI & technology event(s) remained after merging ${eventsMergedCount} overlapping report(s) and excluding ${historySkippedCount} event(s) covered in the last 14 days. Enable additional AI/tech feeds or wait for new developments rather than publishing a repetitive edition.`,
+          code: 'INSUFFICIENT_UNIQUE_EVENTS',
           diagnostics: collection.diagnostics,
           duplicatesRemoved: collection.duplicatesRemoved,
           historySkippedCount,
+          offTopicSkippedCount,
+          eventsMergedCount,
         });
         return;
       }
@@ -133,6 +154,8 @@ function buildApp() {
         collectedCount: freshArticles.length,
         duplicatesRemoved: collection.duplicatesRemoved,
         historySkippedCount,
+        offTopicSkippedCount,
+        eventsMergedCount,
       });
     } catch (err) {
       if (err instanceof GenerationError) {

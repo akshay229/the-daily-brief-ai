@@ -3,6 +3,11 @@ import { describe, it } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
+  areArticlesSameEvent,
+  clusterArticlesByEvent,
+  findIntraEditionEventCollisions,
+} from '../server/events.ts';
+import {
   GenerationError,
   findUnsupportedFigures,
   generateEditionFromArticles,
@@ -15,11 +20,17 @@ import {
 } from '../server/history.ts';
 import {
   canonicalizeUrl,
+  collectNewsFromSources,
   deduplicateArticles,
   parseFeedXml,
   sanitizeFeedText,
 } from '../server/rss.ts';
-import { isSafePublicHttpUrl, loadConfiguredSources } from '../server/sources.ts';
+import {
+  isSafePublicHttpUrl,
+  loadConfiguredSources,
+  resolveSelectedSources,
+} from '../server/sources.ts';
+import { filterAiTechArticles, isAiTechArticle } from '../server/topic.ts';
 import type { CollectedArticle } from '../server/types.ts';
 import { BriefingSection } from '../src/components/BriefingSection.tsx';
 import { KnowledgeSection } from '../src/components/KnowledgeSection.tsx';
@@ -178,11 +189,84 @@ function buildValidModelOutput(urls = SAMPLE_ARTICLES.map((a) => a.url)) {
 }
 
 describe('RSS source configuration & URL safety', () => {
-  it('loads valid public RSS sources from config/rss-sources.json', () => {
+  it('loads valid public AI & technology RSS sources from config/rss-sources.json', () => {
     const sources = loadConfiguredSources();
-    assert.ok(sources.length >= 3);
+    assert.ok(sources.length >= 4);
     assert.ok(sources.every((s) => isSafePublicHttpUrl(s.feedUrl)));
     assert.ok(sources.every((s) => s.licenseNote.length > 10));
+    // Ensure broad general-news feeds were replaced
+    const ids = new Set(sources.map((s) => s.id));
+    assert.ok(!ids.has('bbc-world'));
+    assert.ok(!ids.has('npr-news'));
+    assert.ok(!ids.has('guardian-world'));
+    assert.ok(
+      sources.every((s) => /ai|artificial intelligence|tech|science/i.test(`${s.name} ${s.category}`))
+    );
+  });
+
+  it('filters out unrelated general news, sports, and celebrity stories while keeping AI/tech items', () => {
+    const aiArticle: CollectedArticle = {
+      id: 't1',
+      sourceId: 'techcrunch-ai',
+      publisher: 'TechCrunch',
+      sourceName: 'TechCrunch — Artificial Intelligence',
+      category: 'Artificial Intelligence',
+      headline: 'Startup releases open-weights reasoning model for local laptops',
+      description: 'New software allows developers to run inference offline on consumer GPUs.',
+      url: 'https://techcrunch.com/example-ai-model',
+      canonicalUrl: 'https://techcrunch.com/example-ai-model',
+      publishedAt: '2026-12-28T06:00:00.000Z',
+    };
+    const techPolicyArticle: CollectedArticle = {
+      id: 't2',
+      sourceId: 'guardian-tech',
+      publisher: 'The Guardian',
+      sourceName: 'The Guardian — Technology',
+      category: 'Technology',
+      headline: 'Lawmakers debate semiconductor export rules and AI safety audits',
+      description: 'Policy proposal links microchip trade limits to cybersecurity testing.',
+      url: 'https://www.theguardian.com/technology/example-policy',
+      canonicalUrl: 'https://www.theguardian.com/technology/example-policy',
+      publishedAt: '2026-12-28T05:00:00.000Z',
+    };
+    const sportsArticle: CollectedArticle = {
+      id: 't3',
+      sourceId: 'bbc-tech',
+      publisher: 'BBC News',
+      sourceName: 'BBC News — Technology',
+      category: 'Technology',
+      headline: 'Premier League manager reacts after weekend football derby draw',
+      description: 'Supporters celebrated the late equalizer at the stadium.',
+      url: 'https://www.bbc.com/sport/example',
+      canonicalUrl: 'https://www.bbc.com/sport/example',
+      publishedAt: '2026-12-28T04:00:00.000Z',
+    };
+    const celebArticle: CollectedArticle = {
+      id: 't4',
+      sourceId: 'guardian-tech',
+      publisher: 'The Guardian',
+      sourceName: 'The Guardian — Technology',
+      category: 'Technology',
+      headline: 'Red carpet highlights from the Oscars ceremony and concert tour',
+      description: 'Actors discussed upcoming film releases and fashion choices.',
+      url: 'https://www.theguardian.com/film/example',
+      canonicalUrl: 'https://www.theguardian.com/film/example',
+      publishedAt: '2026-12-28T03:00:00.000Z',
+    };
+
+    assert.equal(isAiTechArticle(aiArticle), true);
+    assert.equal(isAiTechArticle(techPolicyArticle), true);
+    assert.equal(isAiTechArticle(sportsArticle), false);
+    assert.equal(isAiTechArticle(celebArticle), false);
+
+    const { relevantArticles, offTopicSkippedCount } = filterAiTechArticles([
+      aiArticle,
+      techPolicyArticle,
+      sportsArticle,
+      celebArticle,
+    ]);
+    assert.equal(relevantArticles.length, 2);
+    assert.equal(offTopicSkippedCount, 2);
   });
 
   it('blocks unsafe protocols and private/loopback network addresses', () => {
@@ -744,6 +828,562 @@ describe('Cross-edition repetition prevention', () => {
         err instanceof GenerationError &&
         err.statusCode === 422 &&
         err.code === 'REPETITIVE_CONTENT'
+    );
+  });
+});
+
+describe('Event-level deduplication', () => {
+  it('clusters multiple publishers reporting the same event with different headlines and preserves original attribution', () => {
+    const guardian: CollectedArticle = {
+      id: 'g1',
+      sourceId: 'guardian-tech',
+      publisher: 'The Guardian',
+      sourceName: 'The Guardian — Technology',
+      category: 'Technology',
+      headline: 'Singapore charges Megaspeed in case linked to Nvidia AI chip smuggling',
+      description: 'Prosecutors filed criminal charges tied to illegal transfers of restricted Nvidia AI processors.',
+      url: 'https://www.theguardian.com/technology/singapore-megaspeed-nvidia',
+      canonicalUrl: 'https://www.theguardian.com/technology/singapore-megaspeed-nvidia',
+      publishedAt: '2026-12-28T07:00:00.000Z',
+    };
+    const npr: CollectedArticle = {
+      id: 'n1',
+      sourceId: 'npr-tech',
+      publisher: 'NPR',
+      sourceName: 'NPR — Technology',
+      category: 'Technology & Society',
+      headline: 'Singapore charges Megaspeed over alleged illegal transfers of Nvidia AI chips',
+      description: 'Authorities accused the firm of routing advanced Nvidia hardware outside approved destinations.',
+      url: 'https://www.npr.org/2026/12/28/singapore-megaspeed-chips',
+      canonicalUrl: 'https://www.npr.org/2026/12/28/singapore-megaspeed-chips',
+      publishedAt: '2026-12-28T06:45:00.000Z',
+    };
+    const bbc: CollectedArticle = {
+      id: 'b1',
+      sourceId: 'bbc-tech',
+      publisher: 'BBC News',
+      sourceName: 'BBC News — Technology',
+      category: 'Technology',
+      headline: 'Singapore becomes first country to charge Megaspeed in Nvidia chip scandal',
+      description: 'Short summary.',
+      url: 'https://www.bbc.com/news/technology-singapore-megaspeed',
+      canonicalUrl: 'https://www.bbc.com/news/technology-singapore-megaspeed',
+      publishedAt: '2026-12-28T06:30:00.000Z',
+    };
+
+    assert.equal(areArticlesSameEvent(guardian, npr), true);
+    assert.equal(areArticlesSameEvent(guardian, bbc), true);
+    assert.equal(areArticlesSameEvent(npr, bbc), true);
+
+    const clustered = clusterArticlesByEvent([bbc, npr, guardian]);
+    assert.equal(clustered.representatives.length, 1);
+    assert.equal(clustered.eventsMergedCount, 2);
+    assert.equal(clustered.clusters[0].publishers.length, 3);
+    // Picks the richer description (Guardian) while preserving exact publisher & URL
+    assert.equal(clustered.representatives[0].publisher, 'The Guardian');
+    assert.equal(clustered.representatives[0].url, guardian.url);
+  });
+
+  it('keeps different headlines about the same event merged via paraphrased entity+action matching', () => {
+    const a: CollectedArticle = {
+      id: 'p1',
+      sourceId: 'techcrunch-ai',
+      publisher: 'TechCrunch',
+      sourceName: 'TechCrunch — Artificial Intelligence',
+      category: 'Artificial Intelligence',
+      headline: 'OpenAI acquires Windsurf coding assistant startup in $3 billion deal',
+      description: 'The agreement brings Windsurf developer tools inside OpenAI.',
+      url: 'https://techcrunch.com/openai-windsurf-deal',
+      canonicalUrl: 'https://techcrunch.com/openai-windsurf-deal',
+      publishedAt: '2026-12-28T05:00:00.000Z',
+    };
+    const b: CollectedArticle = {
+      id: 'p2',
+      sourceId: 'mit-tech-review',
+      publisher: 'MIT Technology Review',
+      sourceName: 'MIT Technology Review',
+      category: 'AI & Emerging Tech',
+      headline: 'Why Windsurf joined OpenAI to reshape AI software engineering',
+      description: 'Following the acquisition announcement, Windsurf engineers will integrate coding workflows into OpenAI products.',
+      url: 'https://www.technologyreview.com/windsurf-joins-openai',
+      canonicalUrl: 'https://www.technologyreview.com/windsurf-joins-openai',
+      publishedAt: '2026-12-28T08:00:00.000Z',
+    };
+
+    assert.equal(areArticlesSameEvent(a, b), true);
+    const clustered = clusterArticlesByEvent([a, b]);
+    assert.equal(clustered.representatives.length, 1);
+    assert.equal(clustered.eventsMergedCount, 1);
+  });
+
+  it('keeps genuinely different events sharing the same company or broad AI topic separate', () => {
+    const rubinLaunch: CollectedArticle = {
+      id: 'nv1',
+      sourceId: 'techcrunch-ai',
+      publisher: 'TechCrunch',
+      sourceName: 'TechCrunch — Artificial Intelligence',
+      category: 'Artificial Intelligence',
+      headline: 'Nvidia unveils Rubin GPU architecture for next-generation data centers',
+      description: 'The chipmaker detailed memory bandwidth targets and rack designs at its annual developer summit.',
+      url: 'https://techcrunch.com/nvidia-rubin-architecture',
+      canonicalUrl: 'https://techcrunch.com/nvidia-rubin-architecture',
+      publishedAt: '2026-12-28T06:00:00.000Z',
+    };
+    const roboticsDeal: CollectedArticle = {
+      id: 'nv2',
+      sourceId: 'bbc-tech',
+      publisher: 'BBC News',
+      sourceName: 'BBC News — Technology',
+      category: 'Technology',
+      headline: 'Nvidia invests in European warehouse robotics startup',
+      description: 'Funding will accelerate autonomous forklift vision software across logistics hubs.',
+      url: 'https://www.bbc.com/news/nvidia-robotics-investment',
+      canonicalUrl: 'https://www.bbc.com/news/nvidia-robotics-investment',
+      publishedAt: '2026-12-28T06:30:00.000Z',
+    };
+    const securityBug: CollectedArticle = {
+      id: 'nv3',
+      sourceId: 'guardian-tech',
+      publisher: 'The Guardian',
+      sourceName: 'The Guardian — Technology',
+      category: 'Technology',
+      headline: 'Nvidia patches critical container toolkit vulnerability affecting cloud hosts',
+      description: 'Cybersecurity researchers warned the flaw could enable privilege escalation on shared Linux servers.',
+      url: 'https://www.theguardian.com/technology/nvidia-security-patch',
+      canonicalUrl: 'https://www.theguardian.com/technology/nvidia-security-patch',
+      publishedAt: '2026-12-28T07:00:00.000Z',
+    };
+
+    assert.equal(areArticlesSameEvent(rubinLaunch, roboticsDeal), false);
+    assert.equal(areArticlesSameEvent(rubinLaunch, securityBug), false);
+    assert.equal(areArticlesSameEvent(roboticsDeal, securityBug), false);
+
+    const clustered = clusterArticlesByEvent([rubinLaunch, roboticsDeal, securityBug]);
+    assert.equal(clustered.representatives.length, 3);
+    assert.equal(clustered.eventsMergedCount, 0);
+  });
+
+  it('catches cross-edition duplicate events from a different publisher using stored event entities', () => {
+    const nowMs = Date.parse('2026-12-28T12:00:00.000Z');
+    const history = {
+      stories: [
+        {
+          canonicalUrl: 'https://www.theguardian.com/technology/singapore-megaspeed-nvidia',
+          normalizedHeadline: 'singapore charges megaspeed in case linked to nvidia ai chip smuggling',
+          eventEntities: ['singapore', 'megaspeed', 'nvidia'],
+          summaryExcerpt: 'Singapore prosecutors charged Megaspeed over illegal transfers of Nvidia AI chips.',
+          generatedAt: new Date(nowMs - 2 * 24 * 60 * 60 * 1000).toISOString(),
+        },
+      ],
+      learningTopics: [],
+      vocabularyWords: [],
+      didYouKnowFacts: [],
+      quizQuestions: [],
+    };
+
+    const followUpFromAnotherOutlet: CollectedArticle = {
+      id: 'alt-1',
+      sourceId: 'bbc-tech',
+      publisher: 'BBC News',
+      sourceName: 'BBC News — Technology',
+      category: 'Technology',
+      headline: 'Singapore becomes first country to charge Megaspeed in Nvidia chip scandal',
+      description: 'Prosecutors outlined charges linked to restricted Nvidia AI processors.',
+      url: 'https://www.bbc.com/news/technology-singapore-megaspeed',
+      canonicalUrl: 'https://www.bbc.com/news/technology-singapore-megaspeed',
+      publishedAt: new Date(nowMs).toISOString(),
+    };
+
+    const unrelatedFresh: CollectedArticle = SAMPLE_ARTICLES[2];
+    const { freshArticles, skippedCount } = filterRecentDuplicateArticles(
+      [followUpFromAnotherOutlet, unrelatedFresh],
+      history,
+      nowMs
+    );
+    assert.equal(skippedCount, 1);
+    assert.equal(freshArticles.length, 1);
+    assert.equal(freshArticles[0].url, unrelatedFresh.url);
+  });
+
+  it('rejects generation when fewer than 3 unique events exist or when model selects two articles from the same event', async () => {
+    const event1a: CollectedArticle = {
+      id: 'e1a',
+      sourceId: 'guardian-tech',
+      publisher: 'The Guardian',
+      sourceName: 'The Guardian — Technology',
+      category: 'Technology',
+      headline: 'Singapore charges Megaspeed in case linked to Nvidia AI chip smuggling',
+      description: 'Prosecutors filed criminal charges over illegal transfers of Nvidia chips.',
+      url: 'https://www.theguardian.com/technology/megaspeed-a',
+      canonicalUrl: 'https://www.theguardian.com/technology/megaspeed-a',
+      publishedAt: '2026-12-28T07:00:00.000Z',
+    };
+    const event1b: CollectedArticle = {
+      id: 'e1b',
+      sourceId: 'npr-tech',
+      publisher: 'NPR',
+      sourceName: 'NPR — Technology',
+      category: 'Technology & Society',
+      headline: 'Singapore charges Megaspeed over alleged illegal transfers of Nvidia AI chips',
+      description: 'Authorities accused the firm of routing Nvidia chips illegally.',
+      url: 'https://www.npr.org/2026/12/28/megaspeed-b',
+      canonicalUrl: 'https://www.npr.org/2026/12/28/megaspeed-b',
+      publishedAt: '2026-12-28T06:45:00.000Z',
+    };
+    const event2: CollectedArticle = SAMPLE_ARTICLES[2];
+
+    // 3 articles, but only 2 distinct events -> must fail clearly with INSUFFICIENT_UNIQUE_EVENTS
+    await assert.rejects(
+      () =>
+        generateEditionFromArticles([event1a, event1b, event2], [], {
+          aiClient: {
+            interactions: { create: async () => ({ output_text: '{}' }) },
+          } as unknown as NonNullable<Parameters<typeof generateEditionFromArticles>[2]>['aiClient'],
+        }),
+      (err: unknown) =>
+        err instanceof GenerationError &&
+        err.statusCode === 422 &&
+        err.code === 'INSUFFICIENT_UNIQUE_EVENTS'
+    );
+
+    // Even if 4 articles are passed and Gemini selects event1a + event1b + event2, validator blocks it
+    const collisions = findIntraEditionEventCollisions([event1a, event1b, event2]);
+    assert.equal(collisions.length, 1);
+
+    const collidingPayload = buildValidModelOutput([event1a.url, event1b.url, event2.url]);
+    collidingPayload.stories[0].summary =
+      'Prosecutors filed criminal charges over illegal transfers of Nvidia chips.';
+    collidingPayload.stories[1].summary =
+      'Authorities accused the firm of routing Nvidia chips illegally.';
+    assert.throws(
+      () =>
+        validateGeneratedEdition(JSON.stringify(collidingPayload), [
+          event1a,
+          event1b,
+          event2,
+          SAMPLE_ARTICLES[1],
+        ]),
+      (err: unknown) =>
+        err instanceof GenerationError &&
+        err.statusCode === 422 &&
+        err.code === 'DUPLICATE_EVENT_IN_EDITION'
+    );
+  });
+});
+
+describe('RSS feed selection isolation', () => {
+  const configuredSources = loadConfiguredSources();
+
+  it('resolves exact 1, 3, and 6 selected feeds and rejects empty, missing, unknown, or disabled selections', () => {
+    assert.equal(configuredSources.length, 6);
+
+    const one = resolveSelectedSources(configuredSources, ['npr-tech']);
+    assert.equal(one.ok, true);
+    if (one.ok) {
+      assert.deepEqual(
+        one.sources.map((s) => s.id),
+        ['npr-tech']
+      );
+    }
+
+    const three = resolveSelectedSources(configuredSources, [
+      'npr-tech',
+      'bbc-tech',
+      'techcrunch-ai',
+    ]);
+    assert.equal(three.ok, true);
+    if (three.ok) {
+      assert.deepEqual(
+        three.sources.map((s) => s.id),
+        ['techcrunch-ai', 'bbc-tech', 'npr-tech']
+      );
+    }
+
+    const allSix = resolveSelectedSources(
+      configuredSources,
+      configuredSources.map((s) => s.id)
+    );
+    assert.equal(allSix.ok, true);
+    if (allSix.ok) {
+      assert.equal(allSix.sources.length, 6);
+    }
+
+    // Empty array must never fall back to all 6 feeds
+    const empty = resolveSelectedSources(configuredSources, []);
+    assert.equal(empty.ok, false);
+    if (!empty.ok) {
+      assert.equal(empty.statusCode, 400);
+      assert.equal(empty.code, 'NO_SOURCES_SELECTED');
+    }
+
+    // Missing or non-array sourceIds must be rejected
+    for (const invalidInput of [undefined, null, 'npr-tech', { id: 'npr-tech' }, [123]]) {
+      const invalid = resolveSelectedSources(configuredSources, invalidInput);
+      assert.equal(invalid.ok, false);
+      if (!invalid.ok) {
+        assert.equal(invalid.statusCode, 400);
+        assert.equal(invalid.code, 'INVALID_SOURCE_FILTER');
+      }
+    }
+
+    // Unknown IDs must fail instead of falling back
+    const unknown = resolveSelectedSources(configuredSources, ['does-not-exist']);
+    assert.equal(unknown.ok, false);
+    if (!unknown.ok) {
+      assert.equal(unknown.statusCode, 400);
+      assert.equal(unknown.code, 'NO_SOURCES_SELECTED');
+    }
+
+    // Disabled sources must never be selected even if explicitly requested
+    const withDisabled = configuredSources.map((s) =>
+      s.id === 'npr-tech' ? { ...s, enabled: false } : s
+    );
+    const disabledOnly = resolveSelectedSources(withDisabled, ['npr-tech']);
+    assert.equal(disabledOnly.ok, false);
+    if (!disabledOnly.ok) {
+      assert.equal(disabledOnly.statusCode, 400);
+      assert.equal(disabledOnly.code, 'NO_SOURCES_SELECTED');
+    }
+  });
+
+  it('fetches strictly selected feeds for 1, 3, and 6 selections and never calls unselected feed URLs', async () => {
+    const originalFetch = globalThis.fetch;
+    const requestedUrls: string[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      const source = configuredSources.find((s) => s.feedUrl === url);
+      const slug = source?.id ?? 'unknown';
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>AI chip startup unveils ${slug} accelerator architecture</title>
+            <link>https://example.org/${slug}/article-1</link>
+            <description>Engineers detailed a new artificial intelligence processor for cloud servers.</description>
+            <pubDate>Mon, 28 Dec 2026 07:00:00 GMT</pubDate>
+          </item>
+        </channel></rss>`;
+      return new Response(xml, {
+        status: 200,
+        headers: { 'content-type': 'application/rss+xml' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const cases = [
+        ['npr-tech'],
+        ['techcrunch-ai', 'guardian-tech', 'npr-tech'],
+        configuredSources.map((s) => s.id),
+      ];
+
+      for (const requestedIds of cases) {
+        requestedUrls.length = 0;
+        const selection = resolveSelectedSources(configuredSources, requestedIds);
+        assert.equal(selection.ok, true);
+        if (!selection.ok) continue;
+
+        const result = await collectNewsFromSources(selection.sources);
+        const expectedUrls = new Set(selection.sources.map((s) => s.feedUrl));
+        const unselectedUrls = configuredSources
+          .filter((s) => !expectedUrls.has(s.feedUrl))
+          .map((s) => s.feedUrl);
+
+        assert.equal(requestedUrls.length, expectedUrls.size);
+        assert.deepEqual(new Set(requestedUrls), expectedUrls);
+        for (const forbidden of unselectedUrls) {
+          assert.ok(
+            !requestedUrls.includes(forbidden),
+            `Unselected feed URL should never be fetched: ${forbidden}`
+          );
+        }
+        assert.equal(result.diagnostics.length, expectedUrls.size);
+        assert.ok(result.diagnostics.every((d) => d.succeeded));
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('generates 3 distinct stories from a single feed when enough unique events exist and errors clearly when not', async () => {
+    const nprSource = configuredSources.find((s) => s.id === 'npr-tech');
+    assert.ok(nprSource);
+
+    const nprArticles: CollectedArticle[] = [
+      {
+        id: 'npr-1',
+        sourceId: nprSource.id,
+        publisher: nprSource.publisher,
+        sourceName: nprSource.name,
+        category: nprSource.category,
+        headline: 'Hospitals test AI triage software to cut emergency room wait times',
+        description: 'Medical centers deployed machine learning intake tools to prioritize urgent cases.',
+        url: 'https://www.npr.org/2026/12/28/ai-hospital-triage',
+        canonicalUrl: 'https://www.npr.org/2026/12/28/ai-hospital-triage',
+        publishedAt: '2026-12-28T07:00:00.000Z',
+      },
+      {
+        id: 'npr-2',
+        sourceId: nprSource.id,
+        publisher: nprSource.publisher,
+        sourceName: nprSource.name,
+        category: nprSource.category,
+        headline: 'Browser makers patch zero-day cybersecurity flaw affecting mobile phones',
+        description: 'Security engineers shipped urgent software updates to block remote code execution attacks.',
+        url: 'https://www.npr.org/2026/12/28/browser-security-patch',
+        canonicalUrl: 'https://www.npr.org/2026/12/28/browser-security-patch',
+        publishedAt: '2026-12-28T06:00:00.000Z',
+      },
+      {
+        id: 'npr-3',
+        sourceId: nprSource.id,
+        publisher: nprSource.publisher,
+        sourceName: nprSource.name,
+        category: nprSource.category,
+        headline: 'Warehouse robotics firm introduces quieter autonomous pallet movers',
+        description: 'New sensor arrays help industrial robots navigate safely alongside human workers.',
+        url: 'https://www.npr.org/2026/12/28/warehouse-robotics-launch',
+        canonicalUrl: 'https://www.npr.org/2026/12/28/warehouse-robotics-launch',
+        publishedAt: '2026-12-28T05:00:00.000Z',
+      },
+    ];
+
+    const singleFeedModelOutput = {
+      stories: [
+        {
+          sourceUrl: nprArticles[0].url,
+          category: 'AI Applications',
+          headline: 'Hospitals Pilot AI Triage Software in Emergency Rooms',
+          readingTimeMinutes: 2,
+          summary: 'Medical centers deployed machine learning intake tools to help prioritize urgent emergency cases.',
+          whyItMatters: 'Reducing intake delays can free clinicians to focus on critical patients sooner.',
+          whatCanWeLearn: 'AI tools often perform best when assisting human judgment rather than replacing it.',
+        },
+        {
+          sourceUrl: nprArticles[1].url,
+          category: 'Cybersecurity',
+          headline: 'Browser Vendors Patch Critical Mobile Zero-Day Flaw',
+          readingTimeMinutes: 2,
+          summary: 'Security engineers released urgent browser updates to block remote code execution on phones.',
+          whyItMatters: 'Zero-day browser bugs expose everyday users before defenses are widely known.',
+          whatCanWeLearn: 'Promptly installing automatic software updates closes the highest-risk attack window.',
+        },
+        {
+          sourceUrl: nprArticles[2].url,
+          category: 'Robotics & Automation',
+          headline: 'Robotics Firm Rolls Out Quieter Autonomous Pallet Movers',
+          readingTimeMinutes: 2,
+          summary: 'A warehouse robotics company introduced autonomous pallet movers with upgraded sensors for shared floors.',
+          whyItMatters: 'Safer human-robot collaboration accelerates logistics automation without full facility redesigns.',
+          whatCanWeLearn: 'Perception reliability is often the deciding factor for moving robots out of labs.',
+        },
+      ],
+      learningTopic: {
+        category: 'AI Literacy',
+        readingTimeMinutes: 2,
+        title: 'Defense in Depth for Everyday Software',
+        subtitle: 'Why layering independent safeguards reduces the impact of a single bug.',
+        explanation: 'Defense in depth places multiple protective controls around a system so one failure does not grant full access.',
+        realWorldExample: 'Modern browsers pair automatic patching with sandboxing so a compromised web page cannot easily alter the operating system.',
+        keyTakeaway: 'Combining prevention, containment, and quick updates makes digital systems far more resilient.',
+      },
+      wordOfTheDay: {
+        word: 'Triage',
+        pronunciation: '/ˈtriː.ɑːʒ/',
+        partOfSpeech: 'Noun',
+        etymology: 'From French trier, meaning "to sort or select."',
+        meaning: 'The process of prioritizing tasks, cases, or alerts according to urgency and impact.',
+        exampleSentence: 'Security teams use triage rules to address actively exploited flaws first.',
+      },
+      didYouKnow: {
+        title: 'Zero-Day Refers to Response Time',
+        fact: 'A zero-day vulnerability gets its name because defenders have zero days to prepare a fix before it is known.',
+        explanation: 'Once a vendor discovers the flaw, the race begins to build and distribute a patch before widespread abuse occurs.',
+      },
+      quiz: [
+        {
+          prompt: 'How are hospitals using the AI triage software described in the briefing?',
+          options: [
+            'To replace emergency room doctors completely',
+            'To help prioritize urgent incoming emergency cases',
+            'To manufacture surgical robots in clinics',
+            'To bill insurance providers automatically',
+          ],
+          correctIndex: 1,
+          explanation: 'The briefing states hospitals deployed machine learning intake tools to prioritize urgent cases.',
+          sourceSection: 'Today’s Briefing · Story 01',
+        },
+        {
+          prompt: 'What kind of risk did the urgent browser update aim to block?',
+          options: [
+            'Battery overheating during video calls',
+            'Remote code execution attacks on mobile phones',
+            'Slow Wi-Fi signal inside warehouses',
+            'Incorrect weather widget forecasts',
+          ],
+          correctIndex: 1,
+          explanation: 'Security engineers shipped updates to block remote code execution attacks.',
+          sourceSection: 'Today’s Briefing · Story 02',
+        },
+        {
+          prompt: 'What does “triage” mean in practice?',
+          options: [
+            'Deleting old software logs permanently',
+            'Prioritizing cases or alerts by urgency and impact',
+            'Running three identical servers in parallel',
+            'Encrypting backup drives offline',
+          ],
+          correctIndex: 1,
+          explanation: 'Triage means sorting and prioritizing tasks or incidents according to urgency.',
+          sourceSection: 'Word of the Day',
+        },
+      ],
+    };
+
+    const mockClient = {
+      interactions: {
+        create: async () => ({
+          output_text: JSON.stringify(singleFeedModelOutput),
+        }),
+      },
+    } as unknown as NonNullable<Parameters<typeof generateEditionFromArticles>[2]>['aiClient'];
+
+    const generated = await generateEditionFromArticles(
+      nprArticles,
+      [
+        {
+          sourceId: nprSource.id,
+          publisher: nprSource.publisher,
+          name: nprSource.name,
+          succeeded: true,
+          itemCount: 3,
+        },
+      ],
+      { aiClient: mockClient }
+    );
+    assert.equal(generated.edition.stories.length, 3);
+    assert.ok(generated.edition.stories.every((s) => s.publisher === 'NPR'));
+    assert.ok(generated.edition.stories.every((s) => s.sourceUrl.startsWith('https://www.npr.org/')));
+
+    // Single feed with duplicate event articles (< 3 unique events) must throw INSUFFICIENT_UNIQUE_EVENTS
+    const duplicateNprEvent: CollectedArticle = {
+      ...nprArticles[0],
+      id: 'npr-dup',
+      headline: 'Hospitals expand AI triage software tests to lower emergency room delays',
+      description: 'Clinics are piloting machine learning intake tools to prioritize urgent emergency room patients.',
+      url: 'https://www.npr.org/2026/12/28/ai-hospital-triage-followup',
+      canonicalUrl: 'https://www.npr.org/2026/12/28/ai-hospital-triage-followup',
+    };
+
+    await assert.rejects(
+      () =>
+        generateEditionFromArticles([nprArticles[0], duplicateNprEvent, nprArticles[1]], [], {
+          aiClient: mockClient,
+        }),
+      (err: unknown) =>
+        err instanceof GenerationError &&
+        err.statusCode === 422 &&
+        err.code === 'INSUFFICIENT_UNIQUE_EVENTS'
     );
   });
 });

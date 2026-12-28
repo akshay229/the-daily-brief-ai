@@ -4,6 +4,8 @@ import { formatSavedTimestamp } from '../utils/editions';
 
 interface MastheadProps {
   edition: Edition;
+  isDefaultEdition?: boolean;
+  hasGeneratedEditions?: boolean;
   isRead: boolean;
   onToggleRead: () => void;
   onReturnToCurrent: () => void;
@@ -13,6 +15,8 @@ interface MastheadProps {
 
 export function Masthead({
   edition,
+  isDefaultEdition,
+  hasGeneratedEditions = false,
   isRead,
   onToggleRead,
   onReturnToCurrent,
@@ -20,6 +24,7 @@ export function Masthead({
   onOpenGenerator,
 }: MastheadProps) {
   const isGenerated = edition.editionType === 'generated';
+  const showReturnLink = isDefaultEdition !== undefined ? !isDefaultEdition : !edition.isCurrent;
 
   return (
     <section
@@ -43,14 +48,14 @@ export function Masthead({
         </div>
 
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 no-print">
-          {!edition.isCurrent && (
+          {showReturnLink && (
             <button
               type="button"
               onClick={onReturnToCurrent}
               className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1B365D] dark:text-[#8EB2E6] hover:underline underline-offset-4 cursor-pointer whitespace-nowrap"
             >
               <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
-              Latest sample edition
+              {hasGeneratedEditions ? 'Latest edition' : 'Latest sample edition'}
             </button>
           )}
           <button
@@ -77,7 +82,8 @@ export function Masthead({
           The Daily Brief AI
         </h1>
         <p className="mt-3 text-sm sm:text-base text-[#52514C] dark:text-[#B4B2AA] max-w-xl mx-auto leading-relaxed">
-          A calm ten-minute newspaper built for genuine learning and independent thinking.
+          A calm ten-minute daily newspaper on AI and technology, built for genuine learning and
+          independent thinking.
         </p>
       </div>
 
@@ -91,23 +97,34 @@ export function Masthead({
               Transparency notice:
             </strong>{' '}
             Generated {edition.generatedAt ? formatSavedTimestamp(edition.generatedAt) : 'recently'}{' '}
-            from {edition.collectedCount ?? 'verified'} public RSS items
+            from {edition.collectedCount ?? 'verified'} public AI &amp; technology RSS{' '}
+            {typeof edition.eventsMergedCount === 'number' && edition.eventsMergedCount > 0
+              ? `events (${edition.eventsMergedCount} overlapping report${
+                  edition.eventsMergedCount === 1 ? '' : 's'
+                } merged`
+              : 'items'}
             {typeof edition.historySkippedCount === 'number' && edition.historySkippedCount > 0
-              ? ` (${edition.historySkippedCount} recent repeat${
+              ? `${
+                  typeof edition.eventsMergedCount === 'number' && edition.eventsMergedCount > 0
+                    ? ', '
+                    : ' ('
+                }${edition.historySkippedCount} recent repeat${
                   edition.historySkippedCount === 1 ? '' : 's'
                 } skipped)`
+              : typeof edition.eventsMergedCount === 'number' && edition.eventsMergedCount > 0
+              ? ')'
               : ''}
-            . <em>What the source reported</em> reflects each linked publisher’s RSS item;{' '}
-            <em>AI-generated analysis</em> and <em>educational explanations</em> (lesson, word,
-            fact, and quiz) are AI-written.
+            . News reporting comes from each linked original publisher; AI-generated summaries,
+            analysis, and educational content may contain errors—verify important details at the
+            source.
           </p>
         ) : (
           <p className="leading-relaxed">
             <strong className="font-semibold text-[#141413] dark:text-[#EAE8E3]">
               Preview notice:
             </strong>{' '}
-            All news items in this edition are fictional sample stories written for layout and
-            testing purposes—not live current events.
+            All news items in this edition are fictional sample stories provided as a fallback
+            preview—not live current events.
           </p>
         )}
 

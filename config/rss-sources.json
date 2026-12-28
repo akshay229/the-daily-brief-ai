@@ -1,47 +1,56 @@
 [
   {
-    "id": "bbc-world",
+    "id": "techcrunch-ai",
+    "publisher": "TechCrunch",
+    "name": "TechCrunch — Artificial Intelligence",
+    "category": "Artificial Intelligence",
+    "feedUrl": "https://techcrunch.com/category/artificial-intelligence/feed/",
+    "enabled": true,
+    "licenseNote": "Public RSS feed provided for headline and summary reading with attribution and link back to TechCrunch."
+  },
+  {
+    "id": "mit-tech-review",
+    "publisher": "MIT Technology Review",
+    "name": "MIT Technology Review",
+    "category": "AI & Emerging Tech",
+    "feedUrl": "https://www.technologyreview.com/feed/",
+    "enabled": true,
+    "licenseNote": "Public RSS feed provided for non-commercial headline/summary reading with attribution and link back to MIT Technology Review."
+  },
+  {
+    "id": "sciencedaily-ai",
+    "publisher": "ScienceDaily",
+    "name": "ScienceDaily — Artificial Intelligence",
+    "category": "AI Research",
+    "feedUrl": "https://www.sciencedaily.com/rss/computers_math/artificial_intelligence.xml",
+    "enabled": true,
+    "licenseNote": "Public RSS feed of research news summaries with attribution and link back to ScienceDaily."
+  },
+  {
+    "id": "bbc-tech",
     "publisher": "BBC News",
-    "name": "BBC News — World",
-    "category": "World & Policy",
-    "feedUrl": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "name": "BBC News — Technology",
+    "category": "Technology",
+    "feedUrl": "https://feeds.bbci.co.uk/news/technology/rss.xml",
     "enabled": true,
     "licenseNote": "Public RSS feed provided for non-commercial headline/summary reading with attribution and link back to BBC News."
   },
   {
-    "id": "bbc-science",
-    "publisher": "BBC News",
-    "name": "BBC News — Science & Environment",
-    "category": "Science & Environment",
-    "feedUrl": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
-    "enabled": true,
-    "licenseNote": "Public RSS feed provided for non-commercial headline/summary reading with attribution and link back to BBC News."
-  },
-  {
-    "id": "npr-news",
-    "publisher": "NPR",
-    "name": "NPR — Top News",
-    "category": "Public Affairs",
-    "feedUrl": "https://feeds.npr.org/1001/rss.xml",
-    "enabled": true,
-    "licenseNote": "Public RSS feed provided for personal and non-commercial use with attribution and link back to NPR."
-  },
-  {
-    "id": "guardian-world",
+    "id": "guardian-tech",
     "publisher": "The Guardian",
-    "name": "The Guardian — World",
-    "category": "World & Policy",
-    "feedUrl": "https://www.theguardian.com/world/rss",
+    "name": "The Guardian — Technology",
+    "category": "Technology",
+    "feedUrl": "https://www.theguardian.com/technology/rss",
     "enabled": true,
     "licenseNote": "Public RSS feed offered for non-commercial aggregation with attribution and original article links."
   },
   {
-    "id": "nasa-releases",
-    "publisher": "NASA",
-    "name": "NASA — News Releases",
-    "category": "Space & Science",
-    "feedUrl": "https://www.nasa.gov/news-release/feed/",
+    "id": "npr-tech",
+    "publisher": "NPR",
+    "name": "NPR — Technology",
+    "category": "Technology & Society",
+    "feedUrl": "https://feeds.npr.org/1019/rss.xml",
     "enabled": true,
-    "licenseNote": "U.S. federal agency public-domain news releases; attribution to NASA is provided."
+    "licenseNote": "Public RSS feed provided for personal and non-commercial use with attribution and link back to NPR."
   }
 ]

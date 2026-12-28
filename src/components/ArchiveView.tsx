@@ -118,11 +118,14 @@ export function ArchiveView({
         </div>
       ) : (
         <div className="divide-y divide-[#E2E0D8] dark:divide-[#262A30] border-b border-[#E2E0D8] dark:border-[#262A30]">
-          {filteredEditions.map((edition) => {
+          {(() => {
+            const latestGeneratedId = editions.find((e) => e.editionType === 'generated')?.id;
+            return filteredEditions.map((edition) => {
             const isRead = readEditionIds.includes(edition.id);
             const isActive = activeEditionId === edition.id;
             const quizResult = quizResults[edition.id];
             const isGenerated = edition.editionType === 'generated';
+            const isLatestGenerated = isGenerated && edition.id === latestGeneratedId;
 
             return (
               <article
@@ -132,11 +135,13 @@ export function ArchiveView({
                 <div className="md:col-span-3 space-y-1 text-xs text-[#52514C] dark:text-[#AEACA4] tabular-nums">
                   <p className="font-semibold text-[#1B365D] dark:text-[#8EB2E6]">
                     Issue No. {edition.issueNumber}
-                    {isGenerated
-                      ? ' · Live RSS'
+                    {isLatestGenerated
+                      ? ' · Latest AI Edition'
+                      : isGenerated
+                      ? ' · AI Edition'
                       : edition.isCurrent
-                      ? ' · Latest Sample'
-                      : ' · Previous Sample'}
+                      ? ' · Fictional Sample'
+                      : ' · Previous Fictional Sample'}
                   </p>
                   <p className="text-sm font-medium text-[#141413] dark:text-[#EAE8E3]">
                     {edition.dateLabel}
@@ -199,7 +204,8 @@ export function ArchiveView({
                 </div>
               </article>
             );
-          })}
+            });
+          })()}
         </div>
       )}
 

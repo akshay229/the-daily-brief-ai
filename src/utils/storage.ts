@@ -1,7 +1,6 @@
 import type {
   ContentHistoryPayload,
   Edition,
-  FeedbackEntry,
   SavedQuizResult,
   SavedStoryRef,
   ThemeMode,
@@ -14,12 +13,12 @@ import {
 
 const KEYS = {
   theme: 'tdb_theme',
-  feedback: 'tdb_feedback_entries_v1',
   readEditions: 'tdb_read_editions_v1',
   savedStories: 'tdb_saved_stories_v1',
   quizResults: 'tdb_quiz_results_v1',
   generatedEditions: 'tdb_generated_editions_v1',
   contentHistory: 'tdb_content_history_v1',
+  selectedSources: 'tdb_selected_sources_v1',
 } as const;
 
 export interface StorageResult<T> {
@@ -77,30 +76,6 @@ export function saveTheme(theme: ThemeMode): void {
     window.localStorage.setItem(KEYS.theme, theme);
   } catch {
     // Ignore storage write errors
-  }
-}
-
-export function loadFeedbackEntries(): StorageResult<FeedbackEntry[]> {
-  return readJson<FeedbackEntry[]>(KEYS.feedback, []);
-}
-
-export function saveFeedbackEntry(entry: FeedbackEntry): StorageResult<FeedbackEntry[]> {
-  const existing = loadFeedbackEntries();
-  const next = [entry, ...existing.data].slice(0, 25);
-  const res = writeJson(KEYS.feedback, next);
-  return {
-    ok: res.ok,
-    data: res.ok ? next : existing.data,
-    error: res.error,
-  };
-}
-
-export function clearFeedbackEntries(): { ok: boolean; error?: string } {
-  try {
-    window.localStorage.removeItem(KEYS.feedback);
-    return { ok: true };
-  } catch {
-    return { ok: false, error: 'Could not clear saved local feedback.' };
   }
 }
 
@@ -208,6 +183,56 @@ export function recordEditionInHistory(
   const updated = appendEditionToHistory(current, edition, nowMs);
   writeJson(KEYS.contentHistory, updated);
   return updated;
+}
+
+/**
+ * Returns saved RSS source IDs, or `null` if the user has never customized their selection.
+ * An empty array `[]` means the user explicitly unchecked every feed.
+ */
+export function loadSelectedSourceIds(): string[] | null {
+  try {
+    const raw = window.localStorage.getItem(KEYS.selectedSources);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    return Array.from(
+      new Set(
+        parsed
+          .filter((item): item is string => typeof item === 'string')
+          .map((item) => item.trim())
+          .filter(Boolean)
+      )
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function saveSelectedSourceIds(sourceIds: string[]): void {
+  const unique = Array.from(
+    new Set(
+      sourceIds
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim())
+        .filter(Boolean)
+    )
+  );
+  writeJson(KEYS.selectedSources, unique);
+}
+
+/**
+ * Resolves the effective checked IDs against currently enabled server sources.
+ * Defaults to all enabled IDs ONLY when no saved preference exists (`null`).
+ */
+export function resolveEffectiveSelectedSourceIds(
+  enabledSourceIds: string[],
+  savedSourceIds: string[] | null
+): string[] {
+  const enabledSet = new Set(enabledSourceIds);
+  if (savedSourceIds === null) {
+    return Array.from(enabledSet);
+  }
+  return Array.from(new Set(savedSourceIds.filter((id) => enabledSet.has(id))));
 }
 
 export function resetAllLocalData(): boolean {

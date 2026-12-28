@@ -3,7 +3,6 @@ import { ArchiveView } from './components/ArchiveView';
 import { BriefingSection } from './components/BriefingSection';
 import { EditionSkeleton } from './components/EditionSkeleton';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { FeedbackSection } from './components/FeedbackSection';
 import { Footer } from './components/Footer';
 import { GenerateEditionModal } from './components/GenerateEditionModal';
 import { KnowledgeSection } from './components/KnowledgeSection';
@@ -15,7 +14,6 @@ import { SAMPLE_EDITIONS } from './data/editions';
 import type {
   AppView,
   Edition,
-  FeedbackEntry,
   GenerationApiResponse,
   NewsStory,
   SavedQuizResult,
@@ -24,10 +22,8 @@ import type {
 } from './types/edition';
 import { mapGeneratedResponseToEdition } from './utils/editions';
 import {
-  clearFeedbackEntries,
   deleteGeneratedEdition,
   loadContentHistory,
-  loadFeedbackEntries,
   loadGeneratedEditions,
   loadQuizResults,
   loadReadEditions,
@@ -35,7 +31,6 @@ import {
   loadStoredTheme,
   recordEditionInHistory,
   resetAllLocalData,
-  saveFeedbackEntry,
   saveGeneratedEdition,
   saveQuizResult,
   saveTheme,
@@ -49,7 +44,10 @@ export default function App() {
   const [generatedEditions, setGeneratedEditions] = useState<Edition[]>(() =>
     loadGeneratedEditions()
   );
-  const [activeEditionId, setActiveEditionId] = useState<string>(SAMPLE_EDITIONS[0].id);
+  const [activeEditionId, setActiveEditionId] = useState<string>(() => {
+    const saved = loadGeneratedEditions();
+    return saved[0]?.id ?? SAMPLE_EDITIONS[0].id;
+  });
   const [isLoadingEdition, setIsLoadingEdition] = useState(false);
   const [readingProgress, setReadingProgress] = useState(0);
   const [inspectingStory, setInspectingStory] = useState<NewsStory | null>(null);
@@ -61,9 +59,6 @@ export default function App() {
   const [quizResults, setQuizResults] = useState<Record<string, SavedQuizResult>>(() =>
     loadQuizResults()
   );
-  const [feedbackEntries, setFeedbackEntries] = useState<FeedbackEntry[]>(
-    () => loadFeedbackEntries().data
-  );
 
   const loadTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
@@ -74,8 +69,12 @@ export default function App() {
     [generatedEditions]
   );
 
+  const defaultEditionId = generatedEditions[0]?.id ?? SAMPLE_EDITIONS[0].id;
+
   const activeEdition =
-    allEditions.find((e) => e.id === activeEditionId) ?? SAMPLE_EDITIONS[0];
+    allEditions.find((e) => e.id === activeEditionId) ??
+    generatedEditions[0] ??
+    SAMPLE_EDITIONS[0];
 
   // Backfill cross-edition repetition history from any pre-existing generated editions
   useEffect(() => {
@@ -219,22 +218,6 @@ export default function App() {
     setQuizResults(next);
   };
 
-  const handleSubmitFeedback = (entry: FeedbackEntry) => {
-    const res = saveFeedbackEntry(entry);
-    if (res.ok) {
-      setFeedbackEntries(res.data);
-    }
-    return { ok: res.ok, error: res.error };
-  };
-
-  const handleClearFeedback = () => {
-    const res = clearFeedbackEntries();
-    if (res.ok) {
-      setFeedbackEntries([]);
-      showNotice('Saved local feedback cleared.');
-    }
-  };
-
   const handleEditionGenerated = (payload: GenerationApiResponse) => {
     const edition = mapGeneratedResponseToEdition(payload, generatedEditions.length + 1);
     const saved = saveGeneratedEdition(edition);
@@ -255,7 +238,7 @@ export default function App() {
         : '';
     showNotice(
       saved.ok
-        ? `Generated ${edition.issueNumber} from verified RSS sources${skippedSuffix}.`
+        ? `Generated ${edition.issueNumber} from verified AI & tech RSS sources${skippedSuffix}.`
         : 'Generated edition loaded for this session (local storage unavailable).'
     );
   };
@@ -264,7 +247,7 @@ export default function App() {
     const next = deleteGeneratedEdition(editionId);
     setGeneratedEditions(next);
     if (activeEditionId === editionId) {
-      setActiveEditionId(SAMPLE_EDITIONS[0].id);
+      setActiveEditionId(next[0]?.id ?? SAMPLE_EDITIONS[0].id);
     }
     showNotice('Generated edition removed. Sample editions are preserved.');
   };
@@ -275,9 +258,8 @@ export default function App() {
       setReadEditionIds([]);
       setSavedStories([]);
       setQuizResults({});
-      setFeedbackEntries([]);
       setActiveEditionId(SAMPLE_EDITIONS[0].id);
-      showNotice('All local reading history, scores, feedback, and generated editions cleared.');
+      showNotice('All local reading history, scores, bookmarks, and generated editions cleared.');
     }
   };
 
@@ -300,7 +282,7 @@ export default function App() {
             setActiveView('archive');
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
-          onOpenLatest={() => switchEdition(SAMPLE_EDITIONS[0].id)}
+          onOpenLatest={() => switchEdition(defaultEditionId)}
           readingProgress={readingProgress}
         />
 
@@ -322,9 +304,11 @@ export default function App() {
             <>
               <Masthead
                 edition={activeEdition}
+                isDefaultEdition={activeEdition.id === defaultEditionId}
+                hasGeneratedEditions={generatedEditions.length > 0}
                 isRead={readEditionIds.includes(activeEdition.id)}
                 onToggleRead={handleToggleReadEdition}
-                onReturnToCurrent={() => switchEdition(SAMPLE_EDITIONS[0].id)}
+                onReturnToCurrent={() => switchEdition(defaultEditionId)}
                 onOpenArchive={() => {
                   setActiveView('archive');
                   window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -353,20 +337,12 @@ export default function App() {
                 savedResult={quizResults[activeEdition.id]}
                 onSaveResult={handleSaveQuizResult}
               />
-
-              <FeedbackSection
-                editionId={activeEdition.id}
-                editionDateLabel={activeEdition.dateLabel}
-                savedEntries={feedbackEntries}
-                onSubmitFeedback={handleSubmitFeedback}
-                onClearFeedback={handleClearFeedback}
-              />
             </>
           )}
         </main>
 
         <Footer
-          onOpenLatest={() => switchEdition(SAMPLE_EDITIONS[0].id)}
+          onOpenLatest={() => switchEdition(defaultEditionId)}
           onOpenArchive={() => {
             setActiveView('archive');
             window.scrollTo({ top: 0, behavior: 'smooth' });

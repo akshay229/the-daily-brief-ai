@@ -12,9 +12,10 @@ export function Footer({ onOpenLatest, onOpenArchive, onResetLocalData }: Footer
           <p className="font-serif text-lg font-semibold text-[#141413] dark:text-[#F5F3EE]">
             The Daily Brief AI
           </p>
-          <p className="mt-1 text-xs text-[#52514C] dark:text-[#9E9C94] max-w-md leading-relaxed">
-            First-version preview using local fictional sample editions. No external news feeds or
-            paid services are connected.
+          <p className="mt-1 text-xs text-[#52514C] dark:text-[#9E9C94] max-w-lg leading-relaxed">
+            A calm ten-minute daily briefing on AI and technology. Generated editions draw from
+            configured public RSS feeds with server-side AI synthesis; fictional sample editions
+            remain available as a fallback preview.
           </p>
         </div>
 

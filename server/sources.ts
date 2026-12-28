@@ -116,3 +116,40 @@ export function loadConfiguredSources(): RssSourceConfig[] {
 
   return valid;
 }
+
+export type SourceSelectionResult =
+  | { ok: true; sources: RssSourceConfig[] }
+  | { ok: false; statusCode: number; code: string; error: string };
+
+/**
+ * Validates and resolves an explicit list of requested RSS source IDs strictly against
+ * enabled configured sources. Never falls back to all sources when none or fewer are selected.
+ */
+export function resolveSelectedSources(
+  allSources: RssSourceConfig[],
+  requestedIds: unknown
+): SourceSelectionResult {
+  if (!Array.isArray(requestedIds) || !requestedIds.every((id) => typeof id === 'string')) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'INVALID_SOURCE_FILTER',
+      error: 'Select at least one enabled public RSS source using an array of configured source IDs.',
+    };
+  }
+
+  const enabledSources = allSources.filter((s) => s.enabled);
+  const idSet = new Set(requestedIds.map((id) => id.trim()).filter(Boolean));
+  const selectedSources = enabledSources.filter((s) => idSet.has(s.id));
+
+  if (selectedSources.length === 0) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'NO_SOURCES_SELECTED',
+      error: 'Select at least one enabled public RSS source to generate an edition.',
+    };
+  }
+
+  return { ok: true, sources: selectedSources };
+}

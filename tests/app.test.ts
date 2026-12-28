@@ -6,7 +6,6 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ArchiveView } from '../src/components/ArchiveView';
 import { BriefingSection } from '../src/components/BriefingSection';
-import { FeedbackSection } from '../src/components/FeedbackSection';
 import { Footer } from '../src/components/Footer';
 import { KnowledgeSection } from '../src/components/KnowledgeSection';
 import { Masthead } from '../src/components/Masthead';
@@ -19,15 +18,15 @@ import {
   formatSavedTimestamp,
 } from '../src/utils/editions';
 import {
-  clearFeedbackEntries,
-  loadFeedbackEntries,
   loadQuizResults,
   loadReadEditions,
   loadSavedStories,
+  loadSelectedSourceIds,
   loadStoredTheme,
   resetAllLocalData,
-  saveFeedbackEntry,
+  resolveEffectiveSelectedSourceIds,
   saveQuizResult,
+  saveSelectedSourceIds,
   saveTheme,
   toggleEditionRead,
   toggleSavedStory,
@@ -261,52 +260,16 @@ describe('Local storage persistence & resilience', () => {
     assert.equal(loadStoredTheme(), 'dark');
   });
 
-  it('persists feedback entries, caps history, and clears cleanly', () => {
-    const saved = saveFeedbackEntry({
-      id: 'fb-1',
-      editionId: 'edition-001',
-      editionDateLabel: 'December 28, 2026',
-      submittedAt: '2026-12-28T09:00:00.000Z',
-      moreOf: ['World & Policy'],
-      lessOf: [],
-      newTopics: ['Philosophy & Ethics'],
-      customNote: 'Loved the reading pace.',
-    });
-
-    assert.equal(saved.ok, true);
-    const reloaded = loadFeedbackEntries();
-    assert.equal(reloaded.ok, true);
-    assert.equal(reloaded.data.length, 1);
-    assert.equal(reloaded.data[0].customNote, 'Loved the reading pace.');
-
-    const cleared = clearFeedbackEntries();
-    assert.equal(cleared.ok, true);
-    assert.equal(loadFeedbackEntries().data.length, 0);
-  });
-
   it('handles corrupted localStorage JSON and write failures without throwing', () => {
     const win = (globalThis as Record<string, unknown>).window as {
       localStorage: Storage;
     };
-    win.localStorage.setItem('tdb_feedback_entries_v1', '{invalid-json');
-    const badRead = loadFeedbackEntries();
-    assert.equal(badRead.ok, false);
-    assert.deepEqual(badRead.data, []);
+    win.localStorage.setItem('tdb_read_editions_v1', '{invalid-json');
+    assert.deepEqual(loadReadEditions(), []);
 
     const blocked = createMockWindow({ throwOnSet: true });
     (globalThis as Record<string, unknown>).window = blocked.window;
-    const failedSave = saveFeedbackEntry({
-      id: 'fb-2',
-      editionId: 'edition-001',
-      editionDateLabel: 'December 28, 2026',
-      submittedAt: new Date().toISOString(),
-      moreOf: ['Interactive Quizzes'],
-      lessOf: [],
-      newTopics: [],
-      customNote: '',
-    });
-    assert.equal(failedSave.ok, false);
-    assert.ok(failedSave.error);
+    assert.deepEqual(toggleEditionRead('edition-001', true), ['edition-001']);
   });
 
   it('toggles read editions, saved stories, quiz results, and resets data while keeping theme', () => {
@@ -342,6 +305,59 @@ describe('Local storage persistence & resilience', () => {
     assert.deepEqual(loadSavedStories(), []);
     assert.deepEqual(loadQuizResults(), {});
     assert.equal(loadStoredTheme(), 'dark');
+  });
+
+  it('persists RSS feed selections, distinguishes explicit empty from unset, and drops stale IDs', () => {
+    const enabledIds = [
+      'techcrunch-ai',
+      'mit-tech-review',
+      'sciencedaily-ai',
+      'bbc-tech',
+      'guardian-tech',
+      'npr-tech',
+    ];
+
+    // Unset returns null and resolves to all enabled feeds on first use
+    assert.equal(loadSelectedSourceIds(), null);
+    assert.deepEqual(resolveEffectiveSelectedSourceIds(enabledIds, null), enabledIds);
+
+    // Explicit single-feed selection persists across reloads
+    saveSelectedSourceIds(['  npr-tech ', 'npr-tech', '']);
+    assert.deepEqual(loadSelectedSourceIds(), ['npr-tech']);
+    assert.deepEqual(resolveEffectiveSelectedSourceIds(enabledIds, loadSelectedSourceIds()), [
+      'npr-tech',
+    ]);
+
+    // Explicit three-feed selection persists across reloads
+    saveSelectedSourceIds(['npr-tech', 'bbc-tech', 'techcrunch-ai']);
+    assert.deepEqual(resolveEffectiveSelectedSourceIds(enabledIds, loadSelectedSourceIds()), [
+      'npr-tech',
+      'bbc-tech',
+      'techcrunch-ai',
+    ]);
+
+    // Explicit empty selection stays empty (never falls back to all six)
+    saveSelectedSourceIds([]);
+    assert.deepEqual(loadSelectedSourceIds(), []);
+    assert.deepEqual(resolveEffectiveSelectedSourceIds(enabledIds, loadSelectedSourceIds()), []);
+
+    // Removed/stale IDs are filtered out without resurrecting unselected feeds
+    saveSelectedSourceIds(['removed-feed', 'npr-tech']);
+    assert.deepEqual(resolveEffectiveSelectedSourceIds(enabledIds, loadSelectedSourceIds()), [
+      'npr-tech',
+    ]);
+
+    // Corrupt JSON degrades safely to null
+    const win = (globalThis as Record<string, unknown>).window as {
+      localStorage: Storage;
+    };
+    win.localStorage.setItem('tdb_selected_sources_v1', '{broken-json');
+    assert.equal(loadSelectedSourceIds(), null);
+
+    // Reset clears saved feed selection back to first-time default
+    saveSelectedSourceIds(['npr-tech']);
+    assert.equal(resetAllLocalData(), true);
+    assert.equal(loadSelectedSourceIds(), null);
   });
 });
 
@@ -396,13 +412,6 @@ describe('Component SSR smoke checks', () => {
             questions: edition.quiz,
             onSaveResult: noop,
           }),
-          React.createElement(FeedbackSection, {
-            editionId: edition.id,
-            editionDateLabel: edition.dateLabel,
-            savedEntries: [],
-            onSubmitFeedback: () => ({ ok: true }),
-            onClearFeedback: noop,
-          }),
           React.createElement(Footer, {
             onOpenLatest: noop,
             onOpenArchive: noop,
@@ -414,13 +423,14 @@ describe('Component SSR smoke checks', () => {
       assert.ok(html.includes('id="briefing"'));
       assert.ok(html.includes('id="learn"'));
       assert.ok(html.includes('id="quiz"'));
-      assert.ok(html.includes('id="feedback"'));
+      assert.ok(!html.includes('id="feedback"'));
+      assert.ok(!html.includes('Daily Feedback'));
+      assert.ok(html.includes('Preview notice:'));
+      assert.ok(html.includes('fictional sample stories'));
+      assert.ok(!html.includes('No external news feeds'));
       assert.ok(html.includes('Listen'));
       assert.ok(html.includes('Print'));
       assert.ok(html.includes('Mark edition read'));
-      assert.ok(html.includes('What would you like to see more of?'));
-      assert.ok(html.includes('What would you like to see less of?'));
-      assert.ok(html.includes('What new topics would you like to learn about?'));
       assert.ok(html.includes(edition.wordOfTheDay.word));
       assert.ok(html.includes(edition.learningTopic.title));
       assert.ok(html.includes(edition.didYouKnow.title));
@@ -485,8 +495,54 @@ describe('Component SSR smoke checks', () => {
 
     assert.ok(html.includes('Issue No. 001'));
     assert.ok(html.includes('Issue No. 000'));
+    assert.ok(html.includes('Fictional Sample'));
     assert.ok(html.includes('Quiz 3/3'));
     assert.ok(html.includes('>Read<'));
     assert.ok(!html.includes('Generate New Edition'));
+  });
+
+  it('shows accurate transparency notice on generated editions and labels latest AI edition in Archive', () => {
+    const generatedEdition = {
+      ...SAMPLE_EDITIONS[0],
+      id: 'gen-123456',
+      editionType: 'generated' as const,
+      issueNumber: 'LIVE-001',
+      isCurrent: false,
+      sampleLabel: 'AI-Generated Briefing',
+      generatedAt: '2026-12-28T10:00:00.000Z',
+      collectedCount: 12,
+    };
+
+    const mastheadGenerated = renderToStaticMarkup(
+      React.createElement(Masthead, {
+        edition: generatedEdition,
+        isDefaultEdition: true,
+        hasGeneratedEditions: true,
+        isRead: false,
+        onToggleRead: () => {},
+        onReturnToCurrent: () => {},
+        onOpenArchive: () => {},
+        onOpenGenerator: () => {},
+      })
+    );
+    assert.ok(mastheadGenerated.includes('Transparency notice:'));
+    assert.ok(mastheadGenerated.includes('may contain errors'));
+    assert.ok(!mastheadGenerated.includes('Preview notice:'));
+    assert.ok(!mastheadGenerated.includes('Latest edition'));
+
+    const archiveWithGenerated = renderToStaticMarkup(
+      React.createElement(ArchiveView, {
+        editions: [generatedEdition, ...SAMPLE_EDITIONS],
+        activeEditionId: generatedEdition.id,
+        readEditionIds: [],
+        savedStories: [],
+        quizResults: {},
+        onSelectEdition: () => {},
+        onRemoveSavedStory: () => {},
+        onDeleteGeneratedEdition: () => {},
+      })
+    );
+    assert.ok(archiveWithGenerated.includes('Latest AI Edition'));
+    assert.ok(archiveWithGenerated.includes('Fictional Sample'));
   });
 });

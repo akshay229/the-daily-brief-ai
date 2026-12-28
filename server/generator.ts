@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import type { ContentHistoryPayload } from '../src/types/edition.ts';
 import { createEmptyContentHistory } from '../src/utils/history.ts';
+import { clusterArticlesByEvent, findIntraEditionEventCollisions } from './events.ts';
 import { findRepetitionViolations, type RepetitionViolation } from './history.ts';
 import { canonicalizeUrl } from './rss.ts';
 import type { CollectedArticle, FeedFetchDiagnostic } from './types.ts';
@@ -83,7 +84,8 @@ const EDITION_JSON_SCHEMA = {
   properties: {
     stories: {
       type: 'array',
-      description: 'Exactly 3 distinct news briefings grounded in the provided RSS items.',
+      description:
+        'Exactly 3 distinct AI and technology news briefings grounded in the provided RSS items (excluding unrelated politics, sports, celebrity, entertainment, or general world news).',
       items: {
         type: 'object',
         properties: {
@@ -93,7 +95,7 @@ const EDITION_JSON_SCHEMA = {
           },
           category: {
             type: 'string',
-            description: 'Concise editorial category such as World & Policy or Science & Environment.',
+            description: 'Concise AI/tech category such as Artificial Intelligence, Robotics & Automation, Cybersecurity, Software & Computing, or Tech & Society.',
           },
           headline: {
             type: 'string',
@@ -203,21 +205,26 @@ const EDITION_JSON_SCHEMA = {
 } as const;
 
 const SYSTEM_INSTRUCTION = [
-  'You are the editor of "The Daily Brief AI", a calm, educational ten-minute daily newspaper designed for independent thinking.',
+  'You are the editor of "The Daily Brief AI", a calm, ten-minute daily newspaper dedicated strictly to artificial intelligence and technology.',
+  'STRICT AI & TECHNOLOGY SCOPE:',
+  '1. Select exactly 3 DISTINCT real-world events or developments from the provided RSS feed items. Never pick multiple stories covering the same announcement, lawsuit, incident, product launch, or research paper—even when headlines differ.',
+  '2. Every selected story MUST meaningfully cover one of: artificial intelligence, technology and software, robotics and automation, cybersecurity, computing and emerging technology, AI research and product developments, or the impact of AI/technology on jobs, businesses, education, and everyday life.',
+  '3. Prefer natural diversity across relevant subjects (AI models and agents, software and product developments, cybersecurity, robotics and automation, AI research, technology industry developments, and real-world applications of AI). Do NOT force category diversity at the expense of important news—if multiple major AI developments are genuinely different events, include them.',
+  '4. EXCLUDE unrelated politics, sports, celebrity news, entertainment, and general world affairs. Include political, economic, or scientific stories ONLY when they have a direct and meaningful connection to AI or technology.',
   'STRICT FACTUAL ACCURACY RULES:',
-  '1. Select exactly 3 DISTINCT stories from the provided RSS feed items. Prefer diversity across publishers and topics.',
-  '2. Copy each story\'s "sourceUrl" EXACTLY character-for-character from the provided RSS items. Never modify, shorten, or invent a URL.',
-  '3. In "summary" (What the source reported), report ONLY facts clearly present in that item\'s RSS headline and description. NEVER invent events, quotes, motives, statistics, percentages, dollar figures, dates, or people.',
-  '4. In "whyItMatters" and "whatCanWeLearn", write concise, neutral AI-authored analytical framing and learning prompts. Never imply that your analysis was reported by the publisher or introduce new factual claims about the event.',
-  '5. Do NOT repeat any story, learning topic, vocabulary word, Did You Know fact, or quiz question listed in the recently-used exclusion list.',
-  '6. Choose one timeless, well-established "learningTopic" (science, civic literacy, economics, history, systems thinking, or critical thinking) connected thoughtfully to a theme in the briefing.',
-  '7. Choose one useful English "wordOfTheDay" with accurate IPA pronunciation, part of speech, etymology, clear meaning, and original example sentence.',
-  '8. Provide one accurate, well-known "didYouKnow" fact with a concise explanation.',
+  '5. Copy each story\'s "sourceUrl" EXACTLY character-for-character from the provided RSS items. Never modify, shorten, or invent a URL.',
+  '6. In "summary" (What the source reported), report ONLY facts clearly present in that item\'s RSS headline and description. NEVER invent events, quotes, motives, statistics, percentages, dollar figures, dates, or people.',
+  '7. In "whyItMatters" and "whatCanWeLearn", write concise, neutral AI-authored analytical framing and learning prompts explaining why the development matters and what readers can learn. Never imply that your analysis was reported by the publisher or introduce new factual claims about the event.',
+  '8. Do NOT repeat any story, learning topic, vocabulary word, Did You Know fact, or quiz question listed in the recently-used exclusion list.',
+  'EDUCATIONAL SECTION FOCUS:',
+  '9. Choose one timeless, well-established "learningTopic" focused primarily on AI, technology, digital literacy, or critical thinking—connected thoughtfully to a theme in the briefing.',
+  '10. Choose one useful English "wordOfTheDay", preferably relevant to technology, business, or critical thinking, with accurate IPA pronunciation, part of speech, etymology, clear meaning, and original example sentence.',
+  '11. Provide one accurate, well-known "didYouKnow" fact focused on AI, technology, computing, or science, with a concise explanation.',
   'QUIZ QUALITY RULES:',
-  '9. Write exactly 3 multiple-choice "quiz" questions with 4 distinct, plausible options each (correctIndex 0-3). Avoid verbatim copy-paste recall or obvious joke distractors.',
-  '10. Across the 3 questions, cover: (a) comprehension or cause-and-effect from a briefing story, (b) reasoning or nuance grounded in the edition (briefing, Did You Know, or Word of the Day), and (c) practical application of the Learn Something New concept to a short concrete scenario.',
-  '11. Every correct answer MUST be fully supported by text present inside this edition—never require outside trivia. Keep explanations concise and clear.',
-  '12. Never include markdown formatting, HTML tags, or placeholder text inside string values.',
+  '12. Write exactly 3 multiple-choice "quiz" questions with 4 distinct, plausible options each (correctIndex 0-3). Avoid verbatim copy-paste recall or obvious joke distractors.',
+  '13. Across the 3 questions, cover: (a) comprehension or cause-and-effect from a briefing story, (b) reasoning or nuance grounded in the edition (briefing, Did You Know, or Word of the Day), and (c) practical application of the Learn Something New concept to a short concrete scenario.',
+  '14. Every correct answer MUST be fully supported by text present inside this edition—never require outside trivia. Keep explanations concise and clear.',
+  '15. Never include markdown formatting, HTML tags, or placeholder text inside string values.',
 ].join('\n');
 
 function isNonEmptyString(value: unknown): value is string {
@@ -308,6 +315,7 @@ export function validateGeneratedEdition(
   }
 
   const usedUrls = new Set<string>();
+  const selectedSourceArticles: CollectedArticle[] = [];
   const verifiedStories: GeneratedStoryPayload[] = [];
 
   for (const rawItem of rawStories) {
@@ -401,6 +409,18 @@ export function validateGeneratedEdition(
       sourceUrl: matchedArticle.url,
       sourcePublishedAt: matchedArticle.publishedAt,
     });
+    selectedSourceArticles.push(matchedArticle);
+  }
+
+  // Enforce event-level distinctness across the 3 selected stories
+  const eventCollisions = findIntraEditionEventCollisions(selectedSourceArticles);
+  if (eventCollisions.length > 0) {
+    const pair = eventCollisions[0];
+    throw new GenerationError(
+      `Validation blocked two briefings covering the same event ("${pair.first.headline}" and "${pair.second.headline}"). Each edition must contain 3 genuinely distinct developments.`,
+      422,
+      'DUPLICATE_EVENT_IN_EDITION'
+    );
   }
 
   // Validate learning topic
@@ -653,6 +673,17 @@ export async function generateEditionFromArticles(
     );
   }
 
+  const { representatives: uniqueEventArticles, eventsMergedCount } =
+    clusterArticlesByEvent(articles);
+
+  if (uniqueEventArticles.length < 3) {
+    throw new GenerationError(
+      `Only ${uniqueEventArticles.length} distinct AI & technology event(s) were available after grouping ${eventsMergedCount} overlapping report(s). At least 3 genuinely different developments are required—no repetitive or unrelated stories were created.`,
+      422,
+      'INSUFFICIENT_UNIQUE_EVENTS'
+    );
+  }
+
   const apiKey = options?.apiKey ?? process.env.GEMINI_API_KEY;
   if (!options?.aiClient && (!apiKey || apiKey.trim().length === 0)) {
     throw new GenerationError(
@@ -669,8 +700,8 @@ export async function generateEditionFromArticles(
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
 
-  // Cap prompt payload to the top 15 freshest unique items across feeds to respect free-tier token quotas
-  const candidates = articles.slice(0, 15).map((item, idx) => ({
+  // Cap prompt payload to the top 15 freshest unique events across feeds to respect free-tier token quotas
+  const candidates = uniqueEventArticles.slice(0, 15).map((item, idx) => ({
     index: idx + 1,
     publisher: item.publisher,
     category: item.category,
@@ -688,8 +719,8 @@ export async function generateEditionFromArticles(
     const exclusionBlock = buildHistoryExclusionBlock(history, retryViolations);
     const userPrompt = [
       `Today's edition generation timestamp (UTC): ${new Date(nowMs).toISOString()}`,
-      'Below are real, freshly collected public RSS feed items (headlines, dates, brief excerpts, and exact original article URLs).',
-      'Select 3 distinct stories (preferably from different publishers) and produce the complete edition JSON following every factual accuracy and quiz quality rule.',
+      'Below are real, freshly collected public AI and technology RSS feed items (headlines, dates, brief excerpts, and exact original article URLs).',
+      'Select 3 distinct AI or technology stories (preferably from different publishers; exclude unrelated general news) and produce the complete edition JSON following every scope, factual accuracy, educational focus, and quiz quality rule.',
       exclusionBlock ? `\nRECENTLY USED CONTENT — AVOID REPETITION (do not treat as news sources):\n${exclusionBlock}` : '',
       '',
       JSON.stringify(candidates, null, 2),
@@ -722,7 +753,18 @@ export async function generateEditionFromArticles(
       const validated = validateGeneratedEdition(rawText, articles);
 
       // Check educational content & selected stories against cross-edition history
-      const violations = findRepetitionViolations(validated, history, nowMs);
+      const articleByCanonical = new Map(articles.map((a) => [a.canonicalUrl, a]));
+      const violations = findRepetitionViolations(
+        {
+          ...validated,
+          stories: validated.stories.map((s) => ({
+            ...s,
+            description: articleByCanonical.get(canonicalizeUrl(s.sourceUrl))?.description ?? '',
+          })),
+        },
+        history,
+        nowMs
+      );
       if (violations.length > 0) {
         retryViolations = violations;
         const summary = violations
