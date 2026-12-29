@@ -135,7 +135,6 @@ export interface RssSourceInfo {
   publisher: string;
   name: string;
   category: string;
-  feedUrl: string;
   enabled: boolean;
   licenseNote: string;
 }

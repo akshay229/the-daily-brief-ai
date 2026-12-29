@@ -26,7 +26,7 @@ export function GenerateEditionModal({
 
   const [sources, setSources] = useState<RssSourceInfo[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [geminiConfigured, setGeminiConfigured] = useState<boolean>(true);
+  const [adminKey, setAdminKey] = useState<string>('');
   const [loadingSources, setLoadingSources] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState('');
@@ -56,7 +56,6 @@ export function GenerateEditionModal({
         }
         return (await res.json()) as {
           sources: RssSourceInfo[];
-          geminiConfigured: boolean;
         };
       })
       .then((data) => {
@@ -66,7 +65,6 @@ export function GenerateEditionModal({
         const effectiveIds = resolveEffectiveSelectedSourceIds(enabledIds, savedIds);
         setSources(data.sources);
         setSelectedIds(effectiveIds);
-        setGeminiConfigured(Boolean(data.geminiConfigured));
       })
       .catch((err) => {
         if (cancelled) return;
@@ -128,6 +126,12 @@ export function GenerateEditionModal({
       return;
     }
 
+    const trimmedAdminKey = adminKey.trim();
+    if (!trimmedAdminKey) {
+      setError('Enter the administrator access key to generate an edition.');
+      return;
+    }
+
     // Ensure the latest explicit selection is persisted before starting generation
     saveSelectedSourceIds(idsToFetch);
     setGenerating(true);
@@ -138,7 +142,10 @@ export function GenerateEditionModal({
       const contentHistory = loadContentHistory();
       const response = await fetch('/api/editions/generate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${trimmedAdminKey}`,
+        },
         body: JSON.stringify({ sourceIds: idsToFetch, contentHistory }),
       });
 
@@ -223,19 +230,6 @@ export function GenerateEditionModal({
           as a fallback preview.
         </p>
 
-        {!geminiConfigured && !loadingSources && (
-          <div
-            role="alert"
-            className="mt-4 p-3.5 bg-[#FDF2F2] dark:bg-[#271516] border border-[#E5B8B8] dark:border-[#6B2F31] text-xs sm:text-sm text-[#7F1D1D] dark:text-[#FECACA] flex items-start gap-2.5"
-          >
-            <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
-            <span>
-              Server-side Gemini integration is not configured in this environment. Check{' '}
-              <strong>Settings &gt; Secrets</strong> before generating a live edition.
-            </span>
-          </div>
-        )}
-
         <div className="mt-6">
           <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#ECEAE2] dark:border-[#242830]">
             <h3 className="text-xs font-semibold tracking-[0.04em] text-[#52514C] dark:text-[#AEACA4]">
@@ -301,6 +295,31 @@ export function GenerateEditionModal({
           apply. Generated editions are saved locally in this browser.
         </p>
 
+        <div className="mt-5 pt-4 border-t border-[#ECEAE2] dark:border-[#242830]">
+          <label
+            htmlFor="admin-access-key-input"
+            className="block text-xs font-semibold tracking-[0.04em] text-[#52514C] dark:text-[#AEACA4]"
+          >
+            Administrator access key
+          </label>
+          <input
+            id="admin-access-key-input"
+            type="password"
+            value={adminKey}
+            disabled={generating}
+            autoComplete="off"
+            onChange={(e) => {
+              setAdminKey(e.target.value);
+              if (error) setError('');
+            }}
+            placeholder="Required to authorize generation"
+            className="mt-2 w-full px-3 py-2 text-sm bg-white dark:bg-[#111214] text-[#141413] dark:text-[#F1EFEA] border border-[#C8C5BA] dark:border-[#363B45] rounded-sm focus:outline-none focus:border-[#1B365D] dark:focus:border-[#8EB2E6]"
+          />
+          <p className="mt-1.5 text-xs text-[#63615B] dark:text-[#9E9C94]">
+            Verified against the server environment and kept in memory for this session only.
+          </p>
+        </div>
+
         {error && (
           <div
             role="alert"
@@ -338,7 +357,10 @@ export function GenerateEditionModal({
           <button
             type="button"
             disabled={
-              generating || loadingSources || effectiveSelectedIds.length === 0 || !geminiConfigured
+              generating ||
+              loadingSources ||
+              effectiveSelectedIds.length === 0 ||
+              adminKey.trim().length === 0
             }
             onClick={handleGenerate}
             className="inline-flex items-center gap-2 px-5 py-2 text-xs font-medium text-[#FAFAF7] dark:text-[#111214] bg-[#1B365D] dark:bg-[#8EB2E6] rounded-sm hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-opacity cursor-pointer min-h-[40px]"

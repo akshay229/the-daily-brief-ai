@@ -1,12 +1,22 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'node:path';
-import { createServer as createViteServer } from 'vite';
+import { pathToFileURL } from 'node:url';
+import {
+  filterFreshArticles,
+  INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+} from './server/editorial.ts';
 import { clusterArticlesByEvent } from './server/events.ts';
 import { GenerationError, generateEditionFromArticles } from './server/generator.ts';
 import { filterRecentDuplicateArticles, sanitizeContentHistory } from './server/history.ts';
 import { collectNewsFromSources } from './server/rss.ts';
+import {
+  applySecurityHeaders,
+  authorizeAdminRequest,
+  createRateLimiter,
+} from './server/security.ts';
 import { loadConfiguredSources, resolveSelectedSources } from './server/sources.ts';
+import type { CollectedArticle, FeedCollectionResult, FeedFetchDiagnostic } from './server/types.ts';
 import { filterAiTechArticles } from './server/topic.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -14,33 +24,81 @@ const isProduction = process.env.NODE_ENV === 'production';
 
 // Lightweight in-memory guard to prevent accidental burst calls against API quotas
 const GENERATION_COOLDOWN_MS = 10_000;
-let isGenerating = false;
-let lastGenerationAt = 0;
+const REQUEST_BODY_LIMIT = '64kb';
 
-function buildApp() {
+export interface BuildAppOptions {
+  isProduction?: boolean;
+  adminApiKey?: string;
+  trustProxy?: boolean;
+  apiRateLimitMax?: number;
+  generationRateLimitMax?: number;
+  collectNewsFn?: typeof collectNewsFromSources;
+  generateEditionFn?: typeof generateEditionFromArticles;
+}
+
+export function buildApp(options?: BuildAppOptions) {
+  const prodMode = options?.isProduction ?? isProduction;
+  const collectNews = options?.collectNewsFn ?? collectNewsFromSources;
+  const generateEdition = options?.generateEditionFn ?? generateEditionFromArticles;
+  const trustProxy = options?.trustProxy ?? (prodMode || process.env.TRUST_PROXY === 'true');
+
+  let isGenerating = false;
+  let lastGenerationAt = 0;
+
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '128kb' }));
+  if (trustProxy) {
+    app.set('trust proxy', 1);
+  }
 
+  app.use(applySecurityHeaders(prodMode));
+  app.use(
+    '/api',
+    createRateLimiter({
+      windowMs: 60_000,
+      maxRequests: options?.apiRateLimitMax ?? 60,
+      message: 'Too many requests. Please slow down and try again shortly.',
+    })
+  );
+  app.use(express.json({ limit: REQUEST_BODY_LIMIT }));
+
+  // Minimal public health endpoint without exposing secret/config details
   app.get('/api/health', (_req: Request, res: Response) => {
-    const sources = loadConfiguredSources();
-    res.json({
-      status: 'ok',
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
-      enabledSourcesCount: sources.filter((s) => s.enabled).length,
-      schedulingEnabled: false,
-    });
+    res.json({ status: 'ok' });
   });
 
+  // Public source listing exposes only reader-facing metadata (no feed URLs or secret status)
   app.get('/api/sources', (_req: Request, res: Response) => {
-    const sources = loadConfiguredSources();
-    res.json({
-      sources,
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
-    });
+    const sources = loadConfiguredSources().map((s) => ({
+      id: s.id,
+      publisher: s.publisher,
+      name: s.name,
+      category: s.category,
+      enabled: s.enabled,
+      licenseNote: s.licenseNote,
+    }));
+    res.json({ sources });
   });
 
-  app.post('/api/editions/generate', async (req: Request, res: Response) => {
+  const generationRateLimiter = createRateLimiter({
+    windowMs: 15 * 60_000,
+    maxRequests: options?.generationRateLimitMax ?? 10,
+    message: 'Too many edition generation attempts. Please try again later.',
+  });
+
+  app.post('/api/editions/generate', generationRateLimiter, async (req: Request, res: Response) => {
+    // Fail-closed admin authentication before any RSS collection or Gemini API call
+    const configuredAdminKey =
+      options && 'adminApiKey' in options ? options.adminApiKey : process.env.ADMIN_API_KEY;
+    const auth = authorizeAdminRequest(req.headers, configuredAdminKey);
+    if (!auth.ok) {
+      res.status(auth.statusCode).json({
+        error: auth.error,
+        code: auth.code,
+      });
+      return;
+    }
+
     if (isGenerating) {
       res.status(409).json({
         error: 'An edition is already being generated. Please wait for it to complete.',
@@ -80,28 +138,46 @@ function buildApp() {
 
     isGenerating = true;
     try {
-      const collection = await collectNewsFromSources(selectedSources);
-      const succeededFeeds = collection.diagnostics.filter((d) => d.succeeded).length;
+      const nowMs = Date.now();
+      const collection: FeedCollectionResult = await collectNews(selectedSources);
+      const safeDiagnostics = collection.diagnostics.map((d: FeedFetchDiagnostic) => ({
+        name: d.name,
+        succeeded: d.succeeded,
+        itemCount: d.itemCount,
+        error: d.error,
+      }));
 
       if (collection.articles.length < 3) {
         res.status(422).json({
-          error: `Only ${collection.articles.length} valid unique article(s) could be collected (${succeededFeeds}/${selectedSources.length} feeds reachable). At least 3 real articles are required—no fictional edition was generated.`,
+          error: INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
           code: 'INSUFFICIENT_ARTICLES',
-          diagnostics: collection.diagnostics,
+          diagnostics: safeDiagnostics,
+          duplicatesRemoved: collection.duplicatesRemoved,
+        });
+        return;
+      }
+
+      // Enforce original publisher date freshness (no future dates, max age 7 days; prefer last 48h)
+      const freshResult = filterFreshArticles(collection.articles, nowMs);
+      if (freshResult.eligibleArticles.length < 3) {
+        res.status(422).json({
+          error: INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+          code: 'INSUFFICIENT_FRESH_ARTICLES',
+          diagnostics: safeDiagnostics,
           duplicatesRemoved: collection.duplicatesRemoved,
         });
         return;
       }
 
       const { relevantArticles, offTopicSkippedCount } = filterAiTechArticles(
-        collection.articles
+        freshResult.eligibleArticles
       );
 
       if (relevantArticles.length < 3) {
         res.status(422).json({
-          error: `Only ${relevantArticles.length} AI and technology article(s) were found after filtering out ${offTopicSkippedCount} unrelated general-news item(s). At least 3 relevant AI/tech articles are required—no unrelated or fictional stories were added.`,
+          error: INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
           code: 'INSUFFICIENT_TECH_ARTICLES',
-          diagnostics: collection.diagnostics,
+          diagnostics: safeDiagnostics,
           duplicatesRemoved: collection.duplicatesRemoved,
           offTopicSkippedCount,
         });
@@ -113,9 +189,9 @@ function buildApp() {
 
       if (uniqueEventArticles.length < 3) {
         res.status(422).json({
-          error: `Only ${uniqueEventArticles.length} distinct AI & technology event(s) remained after grouping ${eventsMergedCount} overlapping report(s) across publishers. At least 3 genuinely different developments are required—no repetitive or unrelated stories were added.`,
+          error: INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
           code: 'INSUFFICIENT_UNIQUE_EVENTS',
-          diagnostics: collection.diagnostics,
+          diagnostics: safeDiagnostics,
           duplicatesRemoved: collection.duplicatesRemoved,
           offTopicSkippedCount,
           eventsMergedCount,
@@ -124,13 +200,13 @@ function buildApp() {
       }
 
       const { freshArticles, skippedCount: historySkippedCount } =
-        filterRecentDuplicateArticles(uniqueEventArticles, contentHistory);
+        filterRecentDuplicateArticles(uniqueEventArticles, contentHistory, nowMs);
 
       if (freshArticles.length < 3) {
         res.status(422).json({
-          error: `Only ${freshArticles.length} fresh, distinct AI & technology event(s) remained after merging ${eventsMergedCount} overlapping report(s) and excluding ${historySkippedCount} event(s) covered in the last 14 days. Enable additional AI/tech feeds or wait for new developments rather than publishing a repetitive edition.`,
+          error: INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
           code: 'INSUFFICIENT_UNIQUE_EVENTS',
-          diagnostics: collection.diagnostics,
+          diagnostics: safeDiagnostics,
           duplicatesRemoved: collection.duplicatesRemoved,
           historySkippedCount,
           offTopicSkippedCount,
@@ -139,10 +215,10 @@ function buildApp() {
         return;
       }
 
-      const result = await generateEditionFromArticles(
-        freshArticles,
+      const result = await generateEdition(
+        freshArticles as CollectedArticle[],
         collection.diagnostics,
-        { contentHistory }
+        { contentHistory, nowMs }
       );
       lastGenerationAt = Date.now();
 
@@ -166,6 +242,7 @@ function buildApp() {
         return;
       }
 
+      console.error('Unhandled edition generation error:', err);
       res.status(500).json({
         error: 'An unexpected server error occurred while generating the edition.',
         code: 'INTERNAL_ERROR',
@@ -178,6 +255,31 @@ function buildApp() {
   // Catch-all for unknown /api routes
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API endpoint not found.', code: 'NOT_FOUND' });
+  });
+
+  // Sanitized error handler for malformed/oversized JSON bodies and unexpected errors
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const expressErr = err as { type?: string; status?: number };
+    if (expressErr?.type === 'entity.too.large' || expressErr?.status === 413) {
+      res.status(413).json({
+        error: 'Request payload exceeds the maximum allowed size.',
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+      return;
+    }
+    if (expressErr?.type === 'entity.parse.failed' || expressErr?.status === 400) {
+      res.status(400).json({
+        error: 'Invalid JSON request body.',
+        code: 'INVALID_JSON',
+      });
+      return;
+    }
+
+    console.error('Unhandled server error:', err);
+    res.status(500).json({
+      error: 'An unexpected server error occurred.',
+      code: 'INTERNAL_ERROR',
+    });
   });
 
   return app;
@@ -193,6 +295,8 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
+    // Dynamically import Vite only in dev so production runs without devDependencies
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -205,7 +309,13 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+const isMainModule =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

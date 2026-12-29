@@ -1,6 +1,12 @@
 import { GoogleGenAI } from '@google/genai';
 import type { ContentHistoryPayload } from '../src/types/edition.ts';
 import { createEmptyContentHistory } from '../src/utils/history.ts';
+import {
+  checkAvoidablePublisherConcentration,
+  filterFreshArticles,
+  INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+  selectCandidatesForEditorialDiversity,
+} from './editorial.ts';
 import { clusterArticlesByEvent, findIntraEditionEventCollisions } from './events.ts';
 import { findRepetitionViolations, type RepetitionViolation } from './history.ts';
 import { canonicalizeUrl } from './rss.ts';
@@ -77,7 +83,49 @@ export interface ValidatedEditionResult {
   }>;
 }
 
-const MODEL_NAME = 'gemini-helium';
+export const DEFAULT_GEMINI_MODEL = 'gemini-helium';
+
+const DEPRECATED_GEMINI_MODELS = new Set([
+  'gemini-1.5-flash',
+  'gemini-1.5-pro',
+  'gemini-pro',
+  'gemini-2.0-flash',
+  'gemini-2.0-pro',
+  'gemini-2.0-flash-thinking',
+  'lyria-realtime-exp',
+]);
+
+const VALID_MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{1,63}$/i;
+
+/**
+ * Resolves and validates the configured Gemini model ID from options or GEMINI_MODEL env var.
+ * Rejects deprecated/retiring models and malformed identifiers.
+ */
+export function resolveGeminiModel(configuredModel?: string): string {
+  const candidate = (configuredModel ?? process.env.GEMINI_MODEL ?? DEFAULT_GEMINI_MODEL).trim();
+  if (!candidate) {
+    return DEFAULT_GEMINI_MODEL;
+  }
+
+  const normalized = candidate.toLowerCase();
+  if (DEPRECATED_GEMINI_MODELS.has(normalized)) {
+    throw new GenerationError(
+      'The configured AI model is deprecated and not supported. Update GEMINI_MODEL on the server.',
+      500,
+      'INVALID_MODEL_CONFIG'
+    );
+  }
+
+  if (!VALID_MODEL_ID_PATTERN.test(candidate)) {
+    throw new GenerationError(
+      'The configured AI model identifier is invalid. Update GEMINI_MODEL on the server.',
+      500,
+      'INVALID_MODEL_CONFIG'
+    );
+  }
+
+  return candidate;
+}
 
 const EDITION_JSON_SCHEMA = {
   type: 'object',
@@ -206,11 +254,11 @@ const EDITION_JSON_SCHEMA = {
 
 const SYSTEM_INSTRUCTION = [
   'You are the editor of "The Daily Brief AI", a calm, ten-minute daily newspaper dedicated strictly to artificial intelligence and technology.',
-  'STRICT AI & TECHNOLOGY SCOPE:',
+  'STRICT AI, TECHNOLOGY, FRESHNESS & DIVERSITY SCOPE:',
   '1. Select exactly 3 DISTINCT real-world events or developments from the provided RSS feed items. Never pick multiple stories covering the same announcement, lawsuit, incident, product launch, or research paper—even when headlines differ.',
-  '2. Every selected story MUST meaningfully cover one of: artificial intelligence, technology and software, robotics and automation, cybersecurity, computing and emerging technology, AI research and product developments, or the impact of AI/technology on jobs, businesses, education, and everyday life.',
-  '3. Prefer natural diversity across relevant subjects (AI models and agents, software and product developments, cybersecurity, robotics and automation, AI research, technology industry developments, and real-world applications of AI). Do NOT force category diversity at the expense of important news—if multiple major AI developments are genuinely different events, include them.',
-  '4. EXCLUDE unrelated politics, sports, celebrity news, entertainment, and general world affairs. Include political, economic, or scientific stories ONLY when they have a direct and meaningful connection to AI or technology.',
+  '2. Prioritize stories with freshnessBand "last_48_hours" ahead of "last_7_days". Prefer 3 DIFFERENT publishers; avoid selecting all 3 stories from the same publisher when suitable alternatives exist in the provided list. Only select multiple stories from one publisher if fewer than 3 publishers have genuinely relevant stories.',
+  '3. Every selected story MUST meaningfully cover one of: artificial intelligence and machine learning, AI products and applications, robotics and automation, cybersecurity, computing hardware and semiconductors, technology companies and industry developments, or scientific breakthroughs with a clear technology application.',
+  '4. EXCLUDE unrelated politics, sports, celebrity news, entertainment, general world affairs, and loosely related general health, medical research, nutrition, psychology, or pure science stories UNLESS they have a direct, substantial AI or technology connection.',
   'STRICT FACTUAL ACCURACY RULES:',
   '5. Copy each story\'s "sourceUrl" EXACTLY character-for-character from the provided RSS items. Never modify, shorten, or invent a URL.',
   '6. In "summary" (What the source reported), report ONLY facts clearly present in that item\'s RSS headline and description. NEVER invent events, quotes, motives, statistics, percentages, dollar figures, dates, or people.',
@@ -571,9 +619,17 @@ function classifyGeminiError(err: unknown): GenerationError {
 
   if (status === 403 || status === 401 || /API_KEY_INVALID|PERMISSION_DENIED|unauthorized/i.test(message)) {
     return new GenerationError(
-      'The server-side Gemini API key could not be verified. Check Settings > Secrets.',
+      'The server-side AI service credentials could not be verified.',
       502,
       'API_KEY_ERROR'
+    );
+  }
+
+  if (status === 404 || /NOT_FOUND/i.test(message)) {
+    return new GenerationError(
+      'The configured AI model is unavailable. Verify GEMINI_MODEL on the server.',
+      502,
+      'INVALID_MODEL_CONFIG'
     );
   }
 
@@ -585,8 +641,9 @@ function classifyGeminiError(err: unknown): GenerationError {
     );
   }
 
+  console.error('Upstream Gemini generation error:', message);
   return new GenerationError(
-    `Could not generate edition from the AI service: ${message}`,
+    'Could not generate edition from the AI service right now. Please try again later.',
     502,
     'UPSTREAM_GENERATION_ERROR'
   );
@@ -594,7 +651,8 @@ function classifyGeminiError(err: unknown): GenerationError {
 
 function buildHistoryExclusionBlock(
   history: ContentHistoryPayload,
-  retryViolations: RepetitionViolation[]
+  retryViolations: RepetitionViolation[],
+  diversityHint: string | null = null
 ): string {
   const lines: string[] = [];
 
@@ -644,6 +702,10 @@ function buildHistoryExclusionBlock(
     }
   }
 
+  if (diversityHint) {
+    lines.push('', `SOURCE DIVERSITY CORRECTION — ${diversityHint}`);
+  }
+
   return lines.join('\n');
 }
 
@@ -657,6 +719,7 @@ export async function generateEditionFromArticles(
   options?: {
     aiClient?: Pick<GoogleGenAI, 'interactions'>;
     apiKey?: string;
+    model?: string;
     maxAttempts?: number;
     contentHistory?: ContentHistoryPayload;
     nowMs?: number;
@@ -667,27 +730,37 @@ export async function generateEditionFromArticles(
 
   if (articles.length < 3) {
     throw new GenerationError(
-      `Only ${articles.length} valid unique article(s) were retrieved from the selected RSS feeds. At least 3 are required to generate a real edition—no fictional stories were created.`,
+      INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
       422,
       'INSUFFICIENT_ARTICLES'
     );
   }
 
-  const { representatives: uniqueEventArticles, eventsMergedCount } =
-    clusterArticlesByEvent(articles);
+  const fresh = filterFreshArticles(articles, nowMs);
+  if (fresh.eligibleArticles.length < 3) {
+    throw new GenerationError(
+      INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+      422,
+      'INSUFFICIENT_ARTICLES'
+    );
+  }
+
+  const { representatives: uniqueEventArticles } = clusterArticlesByEvent(fresh.eligibleArticles);
 
   if (uniqueEventArticles.length < 3) {
     throw new GenerationError(
-      `Only ${uniqueEventArticles.length} distinct AI & technology event(s) were available after grouping ${eventsMergedCount} overlapping report(s). At least 3 genuinely different developments are required—no repetitive or unrelated stories were created.`,
+      INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
       422,
       'INSUFFICIENT_UNIQUE_EVENTS'
     );
   }
 
+  const modelName = resolveGeminiModel(options?.model);
+
   const apiKey = options?.apiKey ?? process.env.GEMINI_API_KEY;
   if (!options?.aiClient && (!apiKey || apiKey.trim().length === 0)) {
     throw new GenerationError(
-      'Server-side GEMINI_API_KEY is not configured. Check Settings > Secrets before generating a live edition.',
+      'Edition generation is temporarily unavailable because the AI service is not configured on the server.',
       503,
       'MISSING_API_KEY'
     );
@@ -700,27 +773,35 @@ export async function generateEditionFromArticles(
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
 
-  // Cap prompt payload to the top 15 freshest unique events across feeds to respect free-tier token quotas
-  const candidates = uniqueEventArticles.slice(0, 15).map((item, idx) => ({
+  // Cap prompt payload to top 15 ranked unique events (48h prioritized + publisher diversity)
+  const rankedCandidates = selectCandidatesForEditorialDiversity(uniqueEventArticles, {
+    maxCandidates: 15,
+    nowMs,
+  });
+  const candidateArticles = rankedCandidates.map((r) => r.article);
+
+  const candidates = rankedCandidates.map((entry, idx) => ({
     index: idx + 1,
-    publisher: item.publisher,
-    category: item.category,
-    headline: item.headline,
-    description: item.description || '(No short description provided in feed.)',
-    publishedAt: item.publishedAt ?? 'Date unavailable in feed',
-    sourceUrl: item.url,
+    freshnessBand: entry.freshnessBand === 'preferred_48h' ? 'last_48_hours' : 'last_7_days',
+    publisher: entry.article.publisher,
+    category: entry.article.category,
+    headline: entry.article.headline,
+    description: entry.article.description || '(No short description provided in feed.)',
+    publishedAt: entry.article.publishedAt ?? 'Date unavailable in feed',
+    sourceUrl: entry.article.url,
   }));
 
   const maxAttempts = options?.maxAttempts ?? 3;
   let lastError: GenerationError | null = null;
   let retryViolations: RepetitionViolation[] = [];
+  let diversityHint: string | null = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    const exclusionBlock = buildHistoryExclusionBlock(history, retryViolations);
+    const exclusionBlock = buildHistoryExclusionBlock(history, retryViolations, diversityHint);
     const userPrompt = [
       `Today's edition generation timestamp (UTC): ${new Date(nowMs).toISOString()}`,
-      'Below are real, freshly collected public AI and technology RSS feed items (headlines, dates, brief excerpts, and exact original article URLs).',
-      'Select 3 distinct AI or technology stories (preferably from different publishers; exclude unrelated general news) and produce the complete edition JSON following every scope, factual accuracy, educational focus, and quiz quality rule.',
+      'Below are real, freshly collected public AI and technology RSS feed items (headlines, original publication dates, freshnessBand, brief excerpts, and exact original article URLs).',
+      'Select 3 distinct AI or technology stories—prioritizing "last_48_hours" stories and 3 different publishers when alternatives exist—and produce the complete edition JSON following every scope, factual accuracy, educational focus, and quiz quality rule.',
       exclusionBlock ? `\nRECENTLY USED CONTENT — AVOID REPETITION (do not treat as news sources):\n${exclusionBlock}` : '',
       '',
       JSON.stringify(candidates, null, 2),
@@ -730,7 +811,7 @@ export async function generateEditionFromArticles(
 
     try {
       const interaction = await ai.interactions.create({
-        model: MODEL_NAME,
+        model: modelName,
         input: userPrompt,
         system_instruction: SYSTEM_INSTRUCTION,
         store: false,
@@ -750,10 +831,10 @@ export async function generateEditionFromArticles(
         );
       }
 
-      const validated = validateGeneratedEdition(rawText, articles);
+      const validated = validateGeneratedEdition(rawText, candidateArticles);
 
       // Check educational content & selected stories against cross-edition history
-      const articleByCanonical = new Map(articles.map((a) => [a.canonicalUrl, a]));
+      const articleByCanonical = new Map(candidateArticles.map((a) => [a.canonicalUrl, a]));
       const violations = findRepetitionViolations(
         {
           ...validated,
@@ -777,10 +858,25 @@ export async function generateEditionFromArticles(
         );
       }
 
+      // Gently retry if the model needlessly concentrated into fewer publishers when alternatives exist
+      const selectedArticles = validated.stories
+        .map((s) => articleByCanonical.get(canonicalizeUrl(s.sourceUrl)))
+        .filter((a): a is CollectedArticle => Boolean(a));
+      const concentrationIssue = checkAvoidablePublisherConcentration(
+        selectedArticles,
+        candidateArticles
+      );
+      if (concentrationIssue && attempt < maxAttempts) {
+        diversityHint = concentrationIssue;
+        retryViolations = [];
+        await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
+        continue;
+      }
+
       return {
         edition: validated,
         generatedAt: new Date(nowMs).toISOString(),
-        model: MODEL_NAME,
+        model: modelName,
         sourcesSummary: diagnostics.map((d) => ({
           publisher: d.publisher,
           name: d.name,
@@ -796,7 +892,8 @@ export async function generateEditionFromArticles(
         attempt >= maxAttempts ||
         lastError.code === 'RATE_LIMITED' ||
         lastError.code === 'API_KEY_ERROR' ||
-        lastError.code === 'MISSING_API_KEY'
+        lastError.code === 'MISSING_API_KEY' ||
+        lastError.code === 'INVALID_MODEL_CONFIG'
       ) {
         break;
       }

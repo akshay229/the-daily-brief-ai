@@ -296,8 +296,76 @@ export function deduplicateArticles(articles: CollectedArticle[]): {
   return { unique, duplicatesRemoved };
 }
 
+export const MAX_REDIRECT_HOPS = 3;
+
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
 /**
- * Fetches a single public RSS feed with timeout, size limit, and safe URL enforcement.
+ * Performs an HTTP GET with manual redirect handling, validating the initial URL
+ * and every redirect target against isSafePublicHttpUrl BEFORE issuing the request.
+ */
+export async function fetchWithSafeRedirects(
+  initialUrl: string,
+  options?: {
+    fetchFn?: typeof fetch;
+    signal?: AbortSignal;
+    headers?: Record<string, string>;
+    maxRedirects?: number;
+  }
+): Promise<Response> {
+  const fetchFn = options?.fetchFn ?? globalThis.fetch;
+  const maxRedirects = options?.maxRedirects ?? MAX_REDIRECT_HOPS;
+  let currentUrl = initialUrl;
+
+  if (!isSafePublicHttpUrl(currentUrl)) {
+    throw new Error('Blocked unsafe feed URL.');
+  }
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const response = await fetchFn(currentUrl, {
+      method: 'GET',
+      signal: options?.signal,
+      redirect: 'manual',
+      headers: options?.headers,
+    });
+
+    if (REDIRECT_STATUS_CODES.has(response.status)) {
+      // Cancel/release unused body before moving to the next hop
+      void response.body?.cancel?.().catch(() => {});
+
+      if (hop >= maxRedirects) {
+        throw new Error(`Feed exceeded maximum redirect limit (${maxRedirects}).`);
+      }
+
+      const location = response.headers.get('location');
+      if (!location || location.trim().length === 0) {
+        throw new Error('Feed redirect response is missing a Location header.');
+      }
+
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(location.trim(), currentUrl).toString();
+      } catch {
+        throw new Error('Feed redirect returned a malformed URL.');
+      }
+
+      if (!isSafePublicHttpUrl(nextUrl)) {
+        throw new Error('Blocked unsafe redirect target.');
+      }
+
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    return response;
+  }
+
+  throw new Error(`Feed exceeded maximum redirect limit (${maxRedirects}).`);
+}
+
+/**
+ * Fetches a single public RSS feed with timeout, safe manual redirect validation,
+ * size limit, and safe URL enforcement.
  */
 async function fetchSingleFeed(source: RssSourceConfig): Promise<CollectedArticle[]> {
   if (!isSafePublicHttpUrl(source.feedUrl)) {
@@ -308,10 +376,8 @@ async function fetchSingleFeed(source: RssSourceConfig): Promise<CollectedArticl
   const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
   try {
-    const response = await fetch(source.feedUrl, {
-      method: 'GET',
+    const response = await fetchWithSafeRedirects(source.feedUrl, {
       signal: controller.signal,
-      redirect: 'follow',
       headers: {
         'User-Agent': 'TheDailyBriefAI/1.0 (RSS feed reader; headline and summary only)',
         Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9',
@@ -320,11 +386,6 @@ async function fetchSingleFeed(source: RssSourceConfig): Promise<CollectedArticl
 
     if (!response.ok) {
       throw new Error(`HTTP ${response.status} from feed.`);
-    }
-
-    // Double-check final URL after any redirect
-    if (response.url && !isSafePublicHttpUrl(response.url)) {
-      throw new Error('Feed redirected to an unsafe address.');
     }
 
     const contentLength = Number(response.headers.get('content-length') ?? '0');
