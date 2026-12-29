@@ -96,7 +96,9 @@ export function Masthead({
             <strong className="font-semibold text-[#141413] dark:text-[#EAE8E3]">
               Transparency notice:
             </strong>{' '}
-            Generated {edition.generatedAt ? formatSavedTimestamp(edition.generatedAt) : 'recently'}{' '}
+            {edition.status === 'published' && edition.publishedAt
+              ? `Published ${formatSavedTimestamp(edition.publishedAt)}`
+              : `Generated ${edition.generatedAt ? formatSavedTimestamp(edition.generatedAt) : 'recently'}`}{' '}
             from {edition.collectedCount ?? 'verified'} public AI &amp; technology RSS{' '}
             {typeof edition.eventsMergedCount === 'number' && edition.eventsMergedCount > 0
               ? `events (${edition.eventsMergedCount} overlapping report${

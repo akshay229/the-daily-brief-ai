@@ -9,6 +9,7 @@ interface ArchiveViewProps {
   readEditionIds: string[];
   savedStories: SavedStoryRef[];
   quizResults: Record<string, SavedQuizResult>;
+  canDeleteGenerated?: boolean;
   onSelectEdition: (editionId: string) => void;
   onRemoveSavedStory: (storyId: string) => void;
   onDeleteGeneratedEdition: (editionId: string) => void;
@@ -20,6 +21,7 @@ export function ArchiveView({
   readEditionIds,
   savedStories,
   quizResults,
+  canDeleteGenerated = false,
   onSelectEdition,
   onRemoveSavedStory,
   onDeleteGeneratedEdition,
@@ -43,9 +45,9 @@ export function ArchiveView({
             Editions Archive
           </h1>
           <p className="mt-3 text-[15px] leading-relaxed text-[#52514C] dark:text-[#B4B2AA] max-w-2xl">
-            Browse, search, filter, reopen, or remove saved editions. Preserved fictional sample
-            issues stay separate from AI-generated briefings, and automated daily scheduling is
-            not enabled.
+            Browse, search, filter, and reopen published editions from the shared archive. Preserved
+            fictional sample issues stay separate from official published editions, and automated
+            daily scheduling is not enabled.
           </p>
         </div>
       </div>
@@ -191,7 +193,7 @@ export function ArchiveView({
                     <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
                   </button>
 
-                  {isGenerated && (
+                  {isGenerated && canDeleteGenerated && (
                     <button
                       type="button"
                       onClick={() => onDeleteGeneratedEdition(edition.id)}

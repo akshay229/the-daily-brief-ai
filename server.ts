@@ -9,6 +9,7 @@ import {
 import { clusterArticlesByEvent } from './server/events.ts';
 import { GenerationError, generateEditionFromArticles } from './server/generator.ts';
 import { filterRecentDuplicateArticles, sanitizeContentHistory } from './server/history.ts';
+import { validateEditionForPublish } from './server/publish.ts';
 import { collectNewsFromSources } from './server/rss.ts';
 import {
   applySecurityHeaders,
@@ -250,6 +251,34 @@ export function buildApp(options?: BuildAppOptions) {
     } finally {
       isGenerating = false;
     }
+  });
+
+  app.post('/api/editions/verify-publish', generationRateLimiter, (req: Request, res: Response) => {
+    const configuredAdminKey =
+      options && 'adminApiKey' in options ? options.adminApiKey : process.env.ADMIN_API_KEY;
+    const auth = authorizeAdminRequest(req.headers, configuredAdminKey);
+    if (!auth.ok) {
+      res.status(auth.statusCode).json({
+        error: auth.error,
+        code: auth.code,
+      });
+      return;
+    }
+
+    const body = req.body as { edition?: unknown; existingDates?: unknown } | undefined;
+    const validation = validateEditionForPublish(body?.edition, body?.existingDates);
+    if (!validation.ok) {
+      res.status(validation.statusCode).json({
+        error: validation.error,
+        code: validation.code,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      edition: validation.edition,
+    });
   });
 
   // Catch-all for unknown /api routes

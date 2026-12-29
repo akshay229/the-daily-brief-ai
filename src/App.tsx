@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import { ArchiveView } from './components/ArchiveView';
 import { BriefingSection } from './components/BriefingSection';
 import { EditionSkeleton } from './components/EditionSkeleton';
@@ -11,27 +12,26 @@ import { QuizSection } from './components/QuizSection';
 import { SourceModal } from './components/SourceModal';
 import { TopBar } from './components/TopBar';
 import { SAMPLE_EDITIONS } from './data/editions';
+import { isAdminUser, subscribeToAuth, testConnection } from './lib/firebase';
 import type {
   AppView,
   Edition,
-  GenerationApiResponse,
   NewsStory,
   SavedQuizResult,
   SavedStoryRef,
   ThemeMode,
 } from './types/edition';
-import { mapGeneratedResponseToEdition } from './utils/editions';
+import { sortPublishedEditionsDesc } from './utils/sharedEditionSchema';
 import {
-  deleteGeneratedEdition,
-  loadContentHistory,
-  loadGeneratedEditions,
+  deletePublishedEdition,
+  loadPublishedEditions,
+} from './utils/sharedEditions';
+import {
   loadQuizResults,
   loadReadEditions,
   loadSavedStories,
   loadStoredTheme,
-  recordEditionInHistory,
   resetAllLocalData,
-  saveGeneratedEdition,
   saveQuizResult,
   saveTheme,
   toggleEditionRead,
@@ -41,19 +41,19 @@ import {
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => loadStoredTheme());
   const [activeView, setActiveView] = useState<AppView>('edition');
-  const [generatedEditions, setGeneratedEditions] = useState<Edition[]>(() =>
-    loadGeneratedEditions()
-  );
-  const [activeEditionId, setActiveEditionId] = useState<string>(() => {
-    const saved = loadGeneratedEditions();
-    return saved[0]?.id ?? SAMPLE_EDITIONS[0].id;
-  });
+  const [publishedEditions, setPublishedEditions] = useState<Edition[]>([]);
+  const [loadingSharedEditions, setLoadingSharedEditions] = useState(true);
+  const [sharedLoadError, setSharedLoadError] = useState('');
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [activeEditionId, setActiveEditionId] = useState<string>(SAMPLE_EDITIONS[0].id);
+  const [hasUserPickedEdition, setHasUserPickedEdition] = useState(false);
   const [isLoadingEdition, setIsLoadingEdition] = useState(false);
   const [readingProgress, setReadingProgress] = useState(0);
   const [inspectingStory, setInspectingStory] = useState<NewsStory | null>(null);
   const [generatorOpen, setGeneratorOpen] = useState(false);
   const [notice, setNotice] = useState<string>('');
 
+  // Personal reader state stays strictly browser-local (no reader accounts required)
   const [readEditionIds, setReadEditionIds] = useState<string[]>(() => loadReadEditions());
   const [savedStories, setSavedStories] = useState<SavedStoryRef[]>(() => loadSavedStories());
   const [quizResults, setQuizResults] = useState<Record<string, SavedQuizResult>>(() =>
@@ -65,20 +65,51 @@ export default function App() {
   const [pendingScrollSection, setPendingScrollSection] = useState<string | null>(null);
 
   const allEditions = useMemo(
-    () => [...generatedEditions, ...SAMPLE_EDITIONS],
-    [generatedEditions]
+    () => [...publishedEditions, ...SAMPLE_EDITIONS],
+    [publishedEditions]
   );
 
-  const defaultEditionId = generatedEditions[0]?.id ?? SAMPLE_EDITIONS[0].id;
+  const defaultEditionId = publishedEditions[0]?.id ?? SAMPLE_EDITIONS[0].id;
 
   const activeEdition =
     allEditions.find((e) => e.id === activeEditionId) ??
-    generatedEditions[0] ??
+    publishedEditions[0] ??
     SAMPLE_EDITIONS[0];
 
-  // Backfill cross-edition repetition history from any pre-existing generated editions
+  const isAdmin = isAdminUser(authUser);
+
+  // Subscribe to Firebase auth state solely to enable admin publishing/delete controls
   useEffect(() => {
-    loadContentHistory();
+    const unsubscribe = subscribeToAuth((user) => {
+      setAuthUser(user);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Load official published editions from shared Cloud Firestore on mount
+  useEffect(() => {
+    let cancelled = false;
+    void testConnection();
+    loadPublishedEditions().then((result) => {
+      if (cancelled) return;
+      if (result.ok) {
+        setPublishedEditions(result.editions);
+        setSharedLoadError('');
+        if (result.editions.length > 0) {
+          setActiveEditionId((prev) =>
+            hasUserPickedEdition ? prev : result.editions[0].id
+          );
+        }
+      } else {
+        setSharedLoadError(result.error ?? '');
+      }
+      setLoadingSharedEditions(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // Intentionally run once on mount; user navigation after load takes precedence
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Sync Tailwind v4 `.dark` class on <html>
@@ -115,7 +146,7 @@ export default function App() {
       window.removeEventListener('scroll', updateProgress);
       window.removeEventListener('resize', updateProgress);
     };
-  }, [activeView, activeEditionId, isLoadingEdition]);
+  }, [activeView, activeEditionId, isLoadingEdition, loadingSharedEditions]);
 
   // Clear transient timers on unmount
   useEffect(() => {
@@ -131,7 +162,7 @@ export default function App() {
 
   // Reliable section scrolling once the edition view finishes mounting/loading
   useEffect(() => {
-    if (!pendingScrollSection || activeView !== 'edition' || isLoadingEdition) {
+    if (!pendingScrollSection || activeView !== 'edition' || isLoadingEdition || loadingSharedEditions) {
       return;
     }
     const el = document.getElementById(pendingScrollSection);
@@ -139,7 +170,7 @@ export default function App() {
       el.scrollIntoView({ behavior: 'smooth' });
       setPendingScrollSection(null);
     }
-  }, [pendingScrollSection, activeView, isLoadingEdition, activeEditionId]);
+  }, [pendingScrollSection, activeView, isLoadingEdition, loadingSharedEditions, activeEditionId]);
 
   const showNotice = (message: string) => {
     if (noticeTimerRef.current !== null) {
@@ -149,7 +180,7 @@ export default function App() {
     noticeTimerRef.current = window.setTimeout(() => {
       setNotice((current) => (current === message ? '' : current));
       noticeTimerRef.current = null;
-    }, 3400);
+    }, 3800);
   };
 
   const handleToggleTheme = () => {
@@ -160,6 +191,7 @@ export default function App() {
     if (loadTimerRef.current !== null) {
       window.clearTimeout(loadTimerRef.current);
     }
+    setHasUserPickedEdition(true);
     setPendingScrollSection(null);
     setActiveView('edition');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -176,7 +208,7 @@ export default function App() {
   };
 
   const handleNavigateSection = (sectionId: string) => {
-    if (activeView !== 'edition' || isLoadingEdition) {
+    if (activeView !== 'edition' || isLoadingEdition || loadingSharedEditions) {
       setActiveView('edition');
       setPendingScrollSection(sectionId);
       return;
@@ -218,48 +250,44 @@ export default function App() {
     setQuizResults(next);
   };
 
-  const handleEditionGenerated = (payload: GenerationApiResponse) => {
-    const edition = mapGeneratedResponseToEdition(payload, generatedEditions.length + 1);
-    const saved = saveGeneratedEdition(edition);
-    recordEditionInHistory(edition);
-    if (saved.ok) {
-      setGeneratedEditions(saved.data);
-    } else {
-      setGeneratedEditions((prev) => [edition, ...prev]);
-    }
+  const handleEditionPublished = (edition: Edition) => {
+    setPublishedEditions((prev) =>
+      sortPublishedEditionsDesc([edition, ...prev.filter((e) => e.id !== edition.id)])
+    );
+    setSharedLoadError('');
+    setHasUserPickedEdition(true);
     setActiveEditionId(edition.id);
     setActiveView('edition');
     window.scrollTo({ top: 0, behavior: 'smooth' });
-    const skippedSuffix =
-      typeof edition.historySkippedCount === 'number' && edition.historySkippedCount > 0
-        ? ` (${edition.historySkippedCount} recent repeat${
-            edition.historySkippedCount === 1 ? '' : 's'
-          } skipped)`
-        : '';
-    showNotice(
-      saved.ok
-        ? `Generated ${edition.issueNumber} from verified AI & tech RSS sources${skippedSuffix}.`
-        : 'Generated edition loaded for this session (local storage unavailable).'
-    );
+    showNotice(`Published ${edition.issueNumber} to the shared newspaper archive.`);
   };
 
-  const handleDeleteGeneratedEdition = (editionId: string) => {
-    const next = deleteGeneratedEdition(editionId);
-    setGeneratedEditions(next);
-    if (activeEditionId === editionId) {
-      setActiveEditionId(next[0]?.id ?? SAMPLE_EDITIONS[0].id);
+  const handleDeletePublishedEdition = async (editionId: string) => {
+    try {
+      await deletePublishedEdition(editionId, authUser);
+      setPublishedEditions((prev) => {
+        const next = prev.filter((e) => e.id !== editionId);
+        if (activeEditionId === editionId) {
+          setActiveEditionId(next[0]?.id ?? SAMPLE_EDITIONS[0].id);
+        }
+        return next;
+      });
+      showNotice('Published edition removed from the shared archive. Sample editions are preserved.');
+    } catch (err) {
+      showNotice(
+        err instanceof Error ? err.message : 'Could not remove the published edition.'
+      );
     }
-    showNotice('Generated edition removed. Sample editions are preserved.');
   };
 
   const handleResetLocalData = () => {
     if (resetAllLocalData()) {
-      setGeneratedEditions([]);
       setReadEditionIds([]);
       setSavedStories([]);
       setQuizResults({});
-      setActiveEditionId(SAMPLE_EDITIONS[0].id);
-      showNotice('All local reading history, scores, bookmarks, and generated editions cleared.');
+      setHasUserPickedEdition(false);
+      setActiveEditionId(publishedEditions[0]?.id ?? SAMPLE_EDITIONS[0].id);
+      showNotice('Local reading history, quiz scores, and bookmarks cleared. Published editions remain intact.');
     }
   };
 
@@ -287,6 +315,15 @@ export default function App() {
         />
 
         <main id="main-content" className="flex-1 w-full max-w-6xl mx-auto px-5 sm:px-8">
+          {sharedLoadError && activeView === 'edition' && (
+            <div
+              role="status"
+              className="mt-4 px-4 py-2.5 text-xs bg-[#FDF6E9] dark:bg-[#2A2215] border border-[#E5C98B] dark:border-[#6B5325] text-[#7C4D0C] dark:text-[#FDE68A]"
+            >
+              {sharedLoadError}
+            </div>
+          )}
+
           {activeView === 'archive' ? (
             <ArchiveView
               editions={allEditions}
@@ -294,18 +331,19 @@ export default function App() {
               readEditionIds={readEditionIds}
               savedStories={savedStories}
               quizResults={quizResults}
+              canDeleteGenerated={isAdmin}
               onSelectEdition={switchEdition}
               onRemoveSavedStory={handleRemoveSavedStory}
-              onDeleteGeneratedEdition={handleDeleteGeneratedEdition}
+              onDeleteGeneratedEdition={handleDeletePublishedEdition}
             />
-          ) : isLoadingEdition ? (
+          ) : loadingSharedEditions || isLoadingEdition ? (
             <EditionSkeleton />
           ) : (
             <>
               <Masthead
                 edition={activeEdition}
                 isDefaultEdition={activeEdition.id === defaultEditionId}
-                hasGeneratedEditions={generatedEditions.length > 0}
+                hasGeneratedEditions={publishedEditions.length > 0}
                 isRead={readEditionIds.includes(activeEdition.id)}
                 onToggleRead={handleToggleReadEdition}
                 onReturnToCurrent={() => switchEdition(defaultEditionId)}
@@ -354,8 +392,10 @@ export default function App() {
 
         <GenerateEditionModal
           open={generatorOpen}
+          sharedEditions={publishedEditions}
+          authUser={authUser}
           onClose={() => setGeneratorOpen(false)}
-          onEditionGenerated={handleEditionGenerated}
+          onEditionPublished={handleEditionPublished}
         />
 
         {/* Quiet accessible status confirmation toast */}

@@ -1,0 +1,110 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Shared helper primitives ---
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.get('email_verified', false) == true
+        && request.auth.token.get('email', '') is string
+        && request.auth.token.email.lower() == 'akshaykapoor328@gmail.com';
+    }
+
+    // Canonical UTC publication date key (YYYY-MM-DD)
+    function isValidEditionId(id) {
+      return id is string
+        && id.size() == 10
+        && id.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidStoryLite(s) {
+      return s is map
+        && s.rank in ['lead', 'secondary']
+        && s.readingTimeMinutes is int && s.readingTimeMinutes >= 1 && s.readingTimeMinutes <= 15
+        && s.headline is string && s.headline.size() > 0 && s.headline.size() <= 300
+        && s.summary is string && s.summary.size() > 0 && s.summary.size() <= 2000
+        && s.source is map
+        && s.source.isVerifiedExternal == true
+        && s.source.publication is string && s.source.publication.size() > 0
+        && s.source.url is string && s.source.url.size() <= 1000 && s.source.url.matches('^https?://.+');
+    }
+
+    function isValidQuizLite(q) {
+      return q is map
+        && q.prompt is string && q.prompt.size() > 0 && q.prompt.size() <= 500
+        && q.options is list && q.options.size() >= 3 && q.options.size() <= 4
+        && q.correctIndex is int && q.correctIndex >= 0 && q.correctIndex < q.options.size();
+    }
+
+    // Lean validator kept strictly under Firestore's 1,000-expression evaluation cap
+    // (avoiding nested O(N*M) hasAll/hasOnly scans on sub-maps).
+    // Full per-field length, uniqueness, and date checks also run server-side in /api/editions/verify-publish.
+    function isValidEdition(data, editionId) {
+      return data.keys().hasOnly([
+          'id', 'status', 'editionType', 'issueNumber', 'dateLabel', 'isoDate', 'dayOfWeek',
+          'totalReadMinutes', 'sampleLabel', 'themeNote', 'generatedAt', 'publishedAt',
+          'publishedBy', 'model', 'collectedCount', 'duplicatesRemoved', 'eventsMergedCount',
+          'historySkippedCount', 'sourcesSummary', 'stories', 'learningTopic', 'wordOfTheDay',
+          'didYouKnow', 'quiz'
+        ])
+        && data.id == editionId
+        && data.isoDate == editionId
+        && data.status == 'published'
+        && data.editionType == 'generated'
+        && data.publishedAt == request.time
+        && data.publishedBy == request.auth.uid
+        && data.issueNumber is string && data.issueNumber.size() > 0 && data.issueNumber.size() <= 40
+        && data.dateLabel is string && data.dateLabel.size() > 0 && data.dateLabel.size() <= 80
+        && data.dayOfWeek is string && data.dayOfWeek.size() > 0 && data.dayOfWeek.size() <= 24
+        && data.totalReadMinutes is int && data.totalReadMinutes >= 1 && data.totalReadMinutes <= 30
+        && data.sampleLabel is string && data.sampleLabel.size() > 0 && data.sampleLabel.size() <= 80
+        && data.themeNote is string && data.themeNote.size() > 0 && data.themeNote.size() <= 400
+        && data.generatedAt is string && data.generatedAt.size() > 0 && data.generatedAt.size() <= 40
+        && data.model is string && data.model.size() > 0 && data.model.size() <= 80
+        && (!('sourcesSummary' in data) || (data.sourcesSummary is list && data.sourcesSummary.size() <= 20))
+        && data.stories is list && data.stories.size() == 3
+        && isValidStoryLite(data.stories[0])
+        && isValidStoryLite(data.stories[1])
+        && isValidStoryLite(data.stories[2])
+        && data.learningTopic is map && data.learningTopic.title is string && data.learningTopic.title.size() > 0
+        && data.wordOfTheDay is map && data.wordOfTheDay.word is string && data.wordOfTheDay.word.size() > 0
+        && data.didYouKnow is map && data.didYouKnow.title is string && data.didYouKnow.title.size() > 0
+        && data.quiz is list && data.quiz.size() == 3
+        && isValidQuizLite(data.quiz[0])
+        && isValidQuizLite(data.quiz[1])
+        && isValidQuizLite(data.quiz[2]);
+    }
+
+    // Shared published newspaper editions (keyed by YYYY-MM-DD UTC date to prevent duplicates)
+    match /editions/{editionId} {
+      // Public visitors can read ONLY published editions without signing in;
+      // administrators may check non-existent date keys (resource == null) inside publish transactions
+      allow get: if isValidEditionId(editionId) && (
+        (resource == null && isAdmin()) ||
+        (resource != null && resource.data.status == 'published')
+      );
+      allow list: if resource.data.status == 'published';
+
+      // Only the verified administrator can create (publish) one immutable edition per date
+      allow create: if isAdmin()
+        && isValidEditionId(editionId)
+        && isValidEdition(request.resource.data, editionId);
+
+      // Published editions are immutable once live (prevents silent tampering or overwrites)
+      allow update: if false;
+
+      // Only the verified administrator can remove an erroneous edition
+      allow delete: if isAdmin() && isValidEditionId(editionId);
+    }
+
+    // Read-only connection health probe used by startup testConnection()
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, write: if false;
+    }
+  }
+}

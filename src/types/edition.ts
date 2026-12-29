@@ -78,9 +78,12 @@ export interface EditionSourceSummary {
   error?: string;
 }
 
+export type EditionStatus = 'draft' | 'published';
+
 export interface Edition {
   id: string;
   editionType: EditionType;
+  status?: EditionStatus;
   issueNumber: string;
   dateLabel: string;
   isoDate: string;
@@ -90,6 +93,8 @@ export interface Edition {
   sampleLabel: string;
   themeNote: string;
   generatedAt?: string;
+  publishedAt?: string;
+  publishedBy?: string;
   model?: string;
   sourcesSummary?: EditionSourceSummary[];
   collectedCount?: number;

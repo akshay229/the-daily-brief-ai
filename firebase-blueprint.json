@@ -1,0 +1,150 @@
+{
+  "entities": {
+    "PublishedEdition": {
+      "title": "Published Edition",
+      "description": "An official, administrator-reviewed Daily Brief AI newspaper edition published to shared storage for all public readers.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "minLength": 10,
+          "maxLength": 10,
+          "description": "Canonical UTC publication date key (YYYY-MM-DD), enforcing at most one edition per publication date."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["published"],
+          "description": "Publication state. Only published editions are permitted in this collection."
+        },
+        "editionType": {
+          "type": "string",
+          "enum": ["generated"],
+          "description": "Source type for shared editions generated from verified RSS feeds."
+        },
+        "issueNumber": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Display issue label (e.g., ISSUE 2026-12-29)."
+        },
+        "dateLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Formatted display publication date."
+        },
+        "isoDate": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "minLength": 10,
+          "maxLength": 10,
+          "description": "UTC publication date (YYYY-MM-DD) matching document ID."
+        },
+        "dayOfWeek": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "totalReadMinutes": {
+          "type": "integer",
+          "description": "Estimated total reading time in minutes (1–30)."
+        },
+        "sampleLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "themeNote": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "generatedAt": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 40,
+          "description": "ISO timestamp when AI generation completed."
+        },
+        "publishedAt": {
+          "type": "timestamp",
+          "description": "Server timestamp set atomically when the administrator published the edition."
+        },
+        "publishedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the administrator who published this edition."
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "collectedCount": {
+          "type": "integer"
+        },
+        "duplicatesRemoved": {
+          "type": "integer"
+        },
+        "eventsMergedCount": {
+          "type": "integer"
+        },
+        "historySkippedCount": {
+          "type": "integer"
+        },
+        "stories": {
+          "type": "array",
+          "description": "Exactly 3 verified RSS-attributed AI and technology briefing stories."
+        },
+        "learningTopic": {
+          "type": "object",
+          "description": "Educational concept module."
+        },
+        "wordOfTheDay": {
+          "type": "object",
+          "description": "Vocabulary word module."
+        },
+        "didYouKnow": {
+          "type": "object",
+          "description": "Interesting fact module."
+        },
+        "quiz": {
+          "type": "array",
+          "description": "Exactly 3 comprehension and application quiz questions."
+        },
+        "sourcesSummary": {
+          "type": "array",
+          "description": "Summary of configured RSS feeds consulted during generation."
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "editionType",
+        "issueNumber",
+        "dateLabel",
+        "isoDate",
+        "dayOfWeek",
+        "totalReadMinutes",
+        "sampleLabel",
+        "themeNote",
+        "generatedAt",
+        "publishedAt",
+        "publishedBy",
+        "model",
+        "stories",
+        "learningTopic",
+        "wordOfTheDay",
+        "didYouKnow",
+        "quiz"
+      ]
+    }
+  },
+  "firestore": {
+    "/editions/{editionId}": {
+      "schema": { "$ref": "#/entities/PublishedEdition" },
+      "description": "Publicly readable, administrator-published daily newspaper editions keyed by UTC date (YYYY-MM-DD) to guarantee zero duplicate publication dates. Immutable once published."
+    }
+  }
+}
