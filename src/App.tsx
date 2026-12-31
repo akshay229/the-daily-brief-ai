@@ -8,6 +8,7 @@ import { Footer } from './components/Footer';
 import { GenerateEditionModal } from './components/GenerateEditionModal';
 import { KnowledgeSection } from './components/KnowledgeSection';
 import { Masthead } from './components/Masthead';
+import { PendingDraftNotice } from './components/PendingDraftNotice';
 import { QuizSection } from './components/QuizSection';
 import { SourceModal } from './components/SourceModal';
 import { TopBar } from './components/TopBar';
@@ -31,6 +32,16 @@ import {
   formatIssueNumberDisplay,
   getSequentialIssueNumberMap,
 } from './utils/editions';
+import { createEmptyContentHistory, mergeHistoryWithEditions } from './utils/history';
+import {
+  discardPendingMorningDraft,
+  fetchPendingMorningDraft,
+  fetchScheduledStatus,
+  mapStoredMorningDraftToDraftEdition,
+  markPendingMorningDraftPublished,
+  syncScheduledContentHistory,
+  type ScheduledStatusSnapshot,
+} from './utils/scheduledDraft';
 import { sortPublishedEditionsDesc } from './utils/sharedEditionSchema';
 import {
   deletePublishedEdition,
@@ -61,6 +72,10 @@ export default function App() {
   const [readingProgress, setReadingProgress] = useState(0);
   const [inspectingStory, setInspectingStory] = useState<NewsStory | null>(null);
   const [generatorOpen, setGeneratorOpen] = useState(false);
+  const [scheduledStatus, setScheduledStatus] = useState<ScheduledStatusSnapshot | null>(null);
+  const [scheduledStorageError, setScheduledStorageError] = useState<string>('');
+  const [scheduledDraftToReview, setScheduledDraftToReview] = useState<Edition | null>(null);
+  const [scheduledActionBusy, setScheduledActionBusy] = useState(false);
   const [notice, setNotice] = useState<string>('');
 
   // Personal reader state stays strictly browser-local (no reader accounts required)
@@ -103,9 +118,52 @@ export default function App() {
   useEffect(() => {
     const unsubscribe = subscribeToAuth((user) => {
       setAuthUser(user);
+      if (!isAdminUser(user)) {
+        setScheduledStatus(null);
+        setScheduledStorageError('');
+        setScheduledDraftToReview(null);
+        setGeneratorOpen(false);
+      }
     });
     return () => unsubscribe();
   }, []);
+
+  // Load scheduled morning draft status strictly for verified administrators
+  useEffect(() => {
+    if (!isAdmin || !authUser) {
+      setScheduledStatus(null);
+      setScheduledStorageError('');
+      return;
+    }
+    let cancelled = false;
+    fetchScheduledStatus(authUser)
+      .then((snapshot) => {
+        if (!cancelled) {
+          setScheduledStatus(snapshot);
+          setScheduledStorageError('');
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setScheduledStatus(null);
+          setScheduledStorageError(
+            err instanceof Error
+              ? err.message
+              : 'Private draft storage is currently unavailable.'
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, authUser]);
+
+  // Keep server-side cross-edition history aligned with official published editions (admin only)
+  useEffect(() => {
+    if (!isAdmin || !authUser || loadingSharedEditions) return;
+    const history = mergeHistoryWithEditions(createEmptyContentHistory(), publishedEditions);
+    void syncScheduledContentHistory(authUser, history);
+  }, [isAdmin, authUser, loadingSharedEditions, publishedEditions]);
 
   // Load official published editions from shared Cloud Firestore on mount
   useEffect(() => {
@@ -328,12 +386,108 @@ export default function App() {
   const handleAdminSignOut = async () => {
     try {
       setGeneratorOpen(false);
+      setScheduledDraftToReview(null);
+      setScheduledStatus(null);
+      setScheduledStorageError('');
       await signOutAdmin();
       showNotice('Signed out of administrator session.');
     } catch (err) {
       showNotice(err instanceof Error ? err.message : 'Could not sign out.');
     }
   };
+
+  const refreshScheduledStatus = async () => {
+    if (!isAdmin || !authUser) return;
+    try {
+      const snapshot = await fetchScheduledStatus(authUser);
+      setScheduledStatus(snapshot);
+      setScheduledStorageError('');
+    } catch (err) {
+      setScheduledStorageError(
+        err instanceof Error ? err.message : 'Private draft storage is currently unavailable.'
+      );
+    }
+  };
+
+  const handleReviewPendingDraft = async () => {
+    if (!isAdmin || !authUser) return;
+    setScheduledActionBusy(true);
+    try {
+      const stored = await fetchPendingMorningDraft(authUser);
+      if (!stored) {
+        await refreshScheduledStatus();
+        showNotice('No pending morning draft is waiting for review.');
+        return;
+      }
+      if (publishedEditions.some((e) => e.isoDate === stored.dateKey || e.id === stored.dateKey)) {
+        await refreshScheduledStatus();
+        showNotice(
+          `Edition ${stored.dateKey} is already published in Firestore. Use Sync Draft Status to clear the draft reminder.`
+        );
+        return;
+      }
+      const mapped = mapStoredMorningDraftToDraftEdition(stored, publishedEditions.length + 1);
+      setScheduledDraftToReview(mapped);
+      setGeneratorOpen(true);
+    } catch (err) {
+      showNotice(
+        err instanceof Error ? err.message : 'Could not load the pending morning draft.'
+      );
+    } finally {
+      setScheduledActionBusy(false);
+    }
+  };
+
+  const handleDiscardPendingDraft = async (dateKey: string) => {
+    if (!isAdmin || !authUser) return;
+    setScheduledActionBusy(true);
+    try {
+      await discardPendingMorningDraft(authUser, dateKey);
+      setScheduledDraftToReview(null);
+      await refreshScheduledStatus();
+      showNotice(`Scheduled draft for ${dateKey} (IST) discarded.`);
+    } catch (err) {
+      showNotice(
+        err instanceof Error ? err.message : 'Could not discard the pending morning draft.'
+      );
+    } finally {
+      setScheduledActionBusy(false);
+    }
+  };
+
+  const handleScheduledDraftPublished = async (dateKey: string, publishedEdition?: Edition) => {
+    if (!isAdmin || !authUser) return;
+    setScheduledActionBusy(true);
+    try {
+      const allOfficial = publishedEdition
+        ? [publishedEdition, ...publishedEditions.filter((e) => e.id !== publishedEdition.id)]
+        : publishedEditions;
+      const updatedHistory = mergeHistoryWithEditions(createEmptyContentHistory(), allOfficial);
+      await markPendingMorningDraftPublished(authUser, dateKey, updatedHistory);
+      setScheduledDraftToReview(null);
+      await refreshScheduledStatus();
+      if (!publishedEdition) {
+        showNotice(`Draft status for ${dateKey} synced with published archive.`);
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Could not update private draft storage.';
+      showNotice(
+        `Edition ${dateKey} is published in Firestore, but updating draft status failed: ${message} Do not republish—use Sync Draft Status to retry.`
+      );
+    } finally {
+      setScheduledActionBusy(false);
+    }
+  };
+
+  const pendingDraftAlreadyPublished = Boolean(
+    scheduledStatus?.pendingDraftSummary?.dateKey &&
+      publishedEditions.some(
+        (e) =>
+          e.isoDate === scheduledStatus.pendingDraftSummary?.dateKey ||
+          e.id === scheduledStatus.pendingDraftSummary?.dateKey
+      )
+  );
 
   return (
     <ErrorBoundary>
@@ -368,6 +522,23 @@ export default function App() {
             </div>
           )}
 
+          {isAdmin && (
+            <PendingDraftNotice
+              isAdmin={isAdmin}
+              status={scheduledStatus}
+              storageError={scheduledStorageError}
+              alreadyPublishedInFirestore={pendingDraftAlreadyPublished}
+              busy={scheduledActionBusy}
+              onReviewDraft={handleReviewPendingDraft}
+              onDiscardDraft={handleDiscardPendingDraft}
+              onSyncPublishedDraft={(dateKey) => handleScheduledDraftPublished(dateKey)}
+              onOpenManualGenerator={() => {
+                setScheduledDraftToReview(null);
+                setGeneratorOpen(true);
+              }}
+            />
+          )}
+
           {activeView === 'archive' ? (
             <ArchiveView
               editions={visibleEditions}
@@ -399,7 +570,10 @@ export default function App() {
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
                 onOpenGenerator={() => {
-                  if (isAdmin) setGeneratorOpen(true);
+                  if (isAdmin) {
+                    setScheduledDraftToReview(null);
+                    setGeneratorOpen(true);
+                  }
                 }}
               />
 
@@ -449,8 +623,16 @@ export default function App() {
             open={generatorOpen}
             sharedEditions={publishedEditions}
             authUser={authUser}
-            onClose={() => setGeneratorOpen(false)}
+            initialDraft={scheduledDraftToReview}
+            isScheduledDraft={Boolean(scheduledDraftToReview)}
+            scheduledStatus={scheduledStatus}
+            onClose={() => {
+              setGeneratorOpen(false);
+              setScheduledDraftToReview(null);
+            }}
             onEditionPublished={handleEditionPublished}
+            onScheduledDraftPublished={handleScheduledDraftPublished}
+            onScheduledDraftDiscarded={handleDiscardPendingDraft}
           />
         )}
 

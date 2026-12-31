@@ -474,6 +474,9 @@ describe('Production configuration & client secret isolation', () => {
     assert.ok(envExample.includes('GEMINI_API_KEY='));
     assert.ok(envExample.includes('GEMINI_MODEL='));
     assert.ok(envExample.includes('ADMIN_API_KEY='));
+    assert.ok(envExample.includes('SCHEDULER_SECRET='));
+    assert.ok(envExample.includes('GITHUB_DRAFT_TOKEN='));
+    assert.ok(envExample.includes('GITHUB_DRAFT_REPO='));
 
     // Ensure client source never reads private server env vars or imports @google/genai
     const srcFiles: string[] = [];
@@ -493,6 +496,9 @@ describe('Production configuration & client secret isolation', () => {
       const content = fs.readFileSync(file, 'utf-8');
       assert.ok(!content.includes('GEMINI_API_KEY'), `Unexpected GEMINI_API_KEY in ${file}`);
       assert.ok(!content.includes('ADMIN_API_KEY'), `Unexpected ADMIN_API_KEY in ${file}`);
+      assert.ok(!content.includes('SCHEDULER_SECRET'), `Unexpected SCHEDULER_SECRET in ${file}`);
+      assert.ok(!content.includes('GITHUB_DRAFT_TOKEN'), `Unexpected GITHUB_DRAFT_TOKEN in ${file}`);
+      assert.ok(!content.includes('GITHUB_DRAFT_REPO'), `Unexpected GITHUB_DRAFT_REPO in ${file}`);
       assert.ok(!content.includes('@google/genai'), `Unexpected @google/genai import in ${file}`);
       assert.ok(!content.includes('process.env.'), `Unexpected process.env in ${file}`);
     }

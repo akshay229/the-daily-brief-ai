@@ -36,20 +36,32 @@ import {
   saveSelectedSourceIds,
 } from '../utils/storage';
 
+import type { ScheduledStatusSnapshot } from '../utils/scheduledDraft';
+
 interface GenerateEditionModalProps {
   open: boolean;
   sharedEditions: Edition[];
   authUser: User | null;
+  initialDraft?: Edition | null;
+  isScheduledDraft?: boolean;
+  scheduledStatus?: ScheduledStatusSnapshot | null;
   onClose: () => void;
   onEditionPublished: (edition: Edition) => void;
+  onScheduledDraftPublished?: (dateKey: string, publishedEdition?: Edition) => Promise<void> | void;
+  onScheduledDraftDiscarded?: (dateKey: string) => Promise<void> | void;
 }
 
 export function GenerateEditionModal({
   open,
   sharedEditions,
   authUser,
+  initialDraft = null,
+  isScheduledDraft = false,
+  scheduledStatus = null,
   onClose,
   onEditionPublished,
+  onScheduledDraftPublished,
+  onScheduledDraftDiscarded,
 }: GenerateEditionModalProps) {
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
@@ -89,6 +101,11 @@ export function GenerateEditionModal({
     setAllowExtendedFreshness(false);
     setFallback48hEligibleCount(null);
     setSourceDiagnostics([]);
+    if (initialDraft) {
+      setDraftEdition(initialDraft);
+    } else if (isScheduledDraft) {
+      setDraftEdition(null);
+    }
 
     fetch('/api/sources')
       .then(async (res) => {
@@ -124,7 +141,7 @@ export function GenerateEditionModal({
       document.body.style.overflow = previousOverflow;
       previouslyFocused?.focus();
     };
-  }, [open]);
+  }, [open, initialDraft, isScheduledDraft]);
 
   // Separate Escape handler so state transitions never re-fetch or reset selections
   useEffect(() => {
@@ -327,8 +344,13 @@ export function GenerateEditionModal({
         authUser
       );
 
+      const publishedDateKey = published.isoDate;
+      const wasScheduled = isScheduledDraft || Boolean(initialDraft && draftEdition.isoDate === initialDraft.isoDate);
       setDraftEdition(null);
       onEditionPublished(published);
+      if (wasScheduled && onScheduledDraftPublished) {
+        await onScheduledDraftPublished(publishedDateKey, published);
+      }
       onClose();
     } catch (err) {
       setError(
@@ -361,7 +383,11 @@ export function GenerateEditionModal({
               id="generate-modal-title"
               className="mt-1 font-serif text-2xl font-semibold text-[#141413] dark:text-[#F5F3EE]"
             >
-              {draftEdition ? 'Review Draft Edition' : 'Generate New Edition'}
+              {draftEdition
+                ? isScheduledDraft
+                  ? 'Review Pending Morning Draft'
+                  : 'Review Draft Edition'
+                : 'Generate New Edition'}
             </h2>
           </div>
 
@@ -549,6 +575,32 @@ export function GenerateEditionModal({
 
             {/* Admin Google Session & Key confirmation */}
             <div className="pt-4 border-t border-[#ECEAE2] dark:border-[#242830] space-y-3">
+              {isScheduledDraft && (
+                <div className="pb-2">
+                  <label
+                    htmlFor="scheduled-admin-access-key-input"
+                    className="block text-xs font-semibold tracking-[0.04em] text-[#52514C] dark:text-[#AEACA4]"
+                  >
+                    Administrator access key
+                  </label>
+                  <input
+                    id="scheduled-admin-access-key-input"
+                    type="password"
+                    value={adminKey}
+                    disabled={isBusy}
+                    autoComplete="off"
+                    onChange={(e) => {
+                      setAdminKey(e.target.value);
+                      if (error) setError('');
+                    }}
+                    placeholder="Required to authorize publishing this morning draft"
+                    className="mt-2 w-full px-3 py-2 text-sm bg-white dark:bg-[#111214] text-[#141413] dark:text-[#F1EFEA] border border-[#C8C5BA] dark:border-[#363B45] rounded-sm focus:outline-none focus:border-[#1B365D] dark:focus:border-[#8EB2E6]"
+                  />
+                  <p className="mt-1.5 text-[11px] text-[#63615B] dark:text-[#9E9C94]">
+                    Verified against the server environment and kept in memory for this session only.
+                  </p>
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2 text-xs text-[#52514C] dark:text-[#AEACA4]">
                   {adminSignedIn ? (
@@ -614,9 +666,16 @@ export function GenerateEditionModal({
               <button
                 type="button"
                 disabled={isBusy}
-                onClick={() => {
+                onClick={async () => {
+                  const targetDate = draftEdition?.isoDate;
+                  if (isScheduledDraft && targetDate && onScheduledDraftDiscarded) {
+                    await onScheduledDraftDiscarded(targetDate);
+                  }
                   setDraftEdition(null);
                   setError('');
+                  if (isScheduledDraft) {
+                    onClose();
+                  }
                 }}
                 className="px-4 py-2 text-xs font-medium text-[#141413] dark:text-[#EAE8E3] border border-[#C8C5BA] dark:border-[#363B45] rounded-sm hover:bg-[#F0EEE8] dark:hover:bg-[#22262E] disabled:opacity-50 transition-colors cursor-pointer min-h-[40px]"
               >
@@ -741,7 +800,10 @@ export function GenerateEditionModal({
                 {sharedEditions.length === 1 ? '' : 's'} to avoid repeating stories (
                 {REPETITION_WINDOWS_DAYS.stories}d), learning topics (
                 {REPETITION_WINDOWS_DAYS.learningTopics}d), and vocabulary, facts, or quiz questions (
-                {REPETITION_WINDOWS_DAYS.vocabularyWords}d). Automatic scheduling is disabled.
+                {REPETITION_WINDOWS_DAYS.vocabularyWords}d).{' '}
+                {scheduledStatus?.schedulerConfigured
+                  ? `Scheduled morning draft active (${scheduledStatus.schedule.timeLabelIst} / ${scheduledStatus.schedule.timeLabelUtc}, manual review required).`
+                  : 'Scheduled morning draft awaits server scheduler configuration and external cron setup.'}
               </p>
             </div>
 

@@ -1,0 +1,209 @@
+name: Morning Draft Generator
+
+# Scheduling is intentionally DISABLED until manual workflow_dispatch testing passes.
+# To enable daily generation at 07:00 AM IST (01:30 UTC), uncomment the schedule block below
+# only after verifying a manual run creates an unpublished draft and does not auto-publish.
+on:
+  workflow_dispatch: {}
+  # schedule:
+  #   # 01:30 UTC daily = 07:00 AM IST (Asia/Kolkata, UTC+05:30).
+  #   - cron: '30 1 * * *'
+
+# Least privilege: this workflow only makes one outbound HTTPS POST request.
+# It does not need to check out code or access repository contents.
+permissions: {}
+
+# Prevent overlapping workflow runs without cancelling an in-flight generation request.
+concurrency:
+  group: daily-brief-morning-draft
+  cancel-in-progress: false
+
+jobs:
+  trigger-morning-draft:
+    name: Request unpublished morning draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Trigger POST /api/scheduled/morning-draft
+        env:
+          # Configure both secrets under Repository Settings -> Secrets and variables -> Actions.
+          # Never hardcode URLs or tokens in this workflow.
+          DAILY_BRIEF_APP_URL: ${{ secrets.DAILY_BRIEF_APP_URL }}
+          SCHEDULER_SECRET: ${{ secrets.SCHEDULER_SECRET }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          auth_header_file="$(mktemp)"
+          response_file="$(mktemp)"
+          cleanup() {
+            rm -f "$auth_header_file" "$response_file"
+          }
+          trap cleanup EXIT
+
+          if [[ -z "${DAILY_BRIEF_APP_URL:-}" ]]; then
+            echo "::error::Missing required GitHub Actions secret: DAILY_BRIEF_APP_URL"
+            exit 1
+          fi
+
+          if [[ -z "${SCHEDULER_SECRET:-}" ]]; then
+            echo "::error::Missing required GitHub Actions secret: SCHEDULER_SECRET"
+            exit 1
+          fi
+
+          case "$SCHEDULER_SECRET" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::SCHEDULER_SECRET contains invalid newline characters."
+              exit 1
+              ;;
+          esac
+
+          # Validate and normalize the base URL in Python without printing its value.
+          TARGET_URL="$(python3 - <<'PY'
+          import os, sys
+          from urllib.parse import urlsplit
+
+          raw = os.environ.get("DAILY_BRIEF_APP_URL", "").strip()
+          parts = urlsplit(raw)
+          if parts.scheme != "https" or not parts.hostname:
+              print("DAILY_BRIEF_APP_URL must be a valid https:// URL.", file=sys.stderr)
+              sys.exit(1)
+          if parts.username or parts.password or parts.query or parts.fragment:
+              print("DAILY_BRIEF_APP_URL must not contain credentials, query strings, or fragments.", file=sys.stderr)
+              sys.exit(1)
+          if any(ch.isspace() for ch in raw):
+              print("DAILY_BRIEF_APP_URL must not contain whitespace.", file=sys.stderr)
+              sys.exit(1)
+
+          normalized_path = parts.path.rstrip("/")
+          if normalized_path.endswith("/api/scheduled/morning-draft"):
+              print(f"https://{parts.netloc}{normalized_path}")
+          else:
+              print(f"https://{parts.netloc}{normalized_path}/api/scheduled/morning-draft")
+          PY
+          )"
+
+          # Pass Authorization header via a 0600 temp file so the secret never appears in argv or logs.
+          printf 'Authorization: Bearer %s\n' "$SCHEDULER_SECRET" > "$auth_header_file"
+
+          echo "Sending authenticated POST request to /api/scheduled/morning-draft (strict 24-hour window, unpublished draft only)..."
+
+          set +e
+          HTTP_STATUS="$(curl \
+            --silent \
+            --connect-timeout 15 \
+            --max-time 180 \
+            --request POST \
+            --header @"$auth_header_file" \
+            --header "Content-Type: application/json" \
+            --header "Accept: application/json" \
+            --data '{"allowExtendedFreshness":false}' \
+            --output "$response_file" \
+            --write-out '%{http_code}' \
+            "$TARGET_URL")"
+          CURL_EXIT=$?
+          set -e
+
+          # Remove header file immediately after the request completes.
+          rm -f "$auth_header_file"
+
+          if [[ "$CURL_EXIT" -ne 0 ]]; then
+            case "$CURL_EXIT" in
+              6)  reason="DNS lookup failed for the configured application URL." ;;
+              7)  reason="Could not connect to the configured application URL." ;;
+              28) reason="Request timed out waiting for /api/scheduled/morning-draft." ;;
+              35|51|60) reason="TLS/SSL verification failed while connecting to the application URL." ;;
+              *)  reason="Network transport error (curl exit code ${CURL_EXIT})." ;;
+            esac
+            echo "::error::Failed to reach /api/scheduled/morning-draft: ${reason}"
+            exit 1
+          fi
+
+          echo "Server responded with HTTP ${HTTP_STATUS}."
+
+          HTTP_STATUS="$HTTP_STATUS" RESPONSE_FILE="$response_file" python3 - <<'PY'
+          import json, os, sys
+
+          status = int(os.environ["HTTP_STATUS"])
+          secret = os.environ.get("SCHEDULER_SECRET", "").strip()
+          app_url = os.environ.get("DAILY_BRIEF_APP_URL", "").strip().rstrip("/")
+
+          def scrub(value):
+              text = str(value)
+              if secret:
+                  text = text.replace(secret, "[REDACTED]")
+              if app_url:
+                  text = text.replace(app_url, "[APP_URL]")
+              return text[:400]
+
+          data = None
+          try:
+              with open(os.environ["RESPONSE_FILE"], "r", encoding="utf-8") as fh:
+                  raw = fh.read().strip()
+                  if raw:
+                      parsed = json.loads(raw)
+                      if isinstance(parsed, dict):
+                          data = parsed
+          except Exception:
+              data = None
+
+          if status == 201:
+              if not data or data.get("ok") is not True:
+                  print("::error::Unexpected HTTP 201 response payload from server.")
+                  sys.exit(1)
+              if data.get("status") != "draft" or data.get("autoPublished") is not False:
+                  print("::error::Safety check failed: response did not confirm an unpublished draft (status=draft, autoPublished=false).")
+                  sys.exit(1)
+              print(
+                  "Morning draft created (unpublished): "
+                  f"dateKey={scrub(data.get('dateKey', 'unknown'))}, "
+                  f"timezone={scrub(data.get('timezone', 'Asia/Kolkata'))}, "
+                  f"freshnessWindowHours={scrub(data.get('freshnessWindowHours', 24))}, "
+                  f"storyCount={scrub(data.get('storyCount', 'unknown'))}, "
+                  "autoPublished=false"
+              )
+              sys.exit(0)
+
+          if status == 200:
+              if not data or data.get("ok") is not True or data.get("skipped") is not True:
+                  print("::error::Unexpected HTTP 200 response payload (expected ok=true, skipped=true).")
+                  sys.exit(1)
+              if data.get("autoPublished") is not False:
+                  print("::error::Safety check failed: skipped response did not confirm autoPublished=false.")
+                  sys.exit(1)
+              print(
+                  "Morning draft run skipped safely (no duplicate created): "
+                  f"dateKey={scrub(data.get('dateKey', 'unknown'))}, "
+                  f"code={scrub(data.get('code', 'SKIPPED'))}, "
+                  f"reason={scrub(data.get('reason', 'Already handled.'))}, "
+                  "autoPublished=false"
+              )
+              sys.exit(0)
+
+          # Map non-2xx responses clearly without exposing raw HTML, headers, or credentials.
+          code = scrub(data.get("code", "UNKNOWN_ERROR")) if data else "NON_JSON_RESPONSE"
+          msg = scrub(data.get("error") or data.get("reason") or "") if data else ""
+          eligible = data.get("eligibleCount") if data else None
+
+          hints = {
+              400: "Bad request payload rejected by server.",
+              401: "Authentication failed. Verify GitHub Actions secret SCHEDULER_SECRET matches the server secret.",
+              403: "Request forbidden by application or hosting proxy policy.",
+              409: "Generation already in progress or storage write conflict.",
+              422: "Draft generation rejected by strict 24-hour freshness or editorial quality checks.",
+              429: "Rate limit exceeded on application or private GitHub draft storage.",
+              502: "Upstream private GitHub draft storage or generation failure.",
+              503: "Server is missing required configuration (SCHEDULER_SECRET or GitHub draft storage secrets).",
+          }
+          hint = hints.get(status, f"Unexpected HTTP status {status}.")
+          details = f"code={code}"
+          if isinstance(eligible, int):
+              details += f", eligibleCount={eligible}"
+          if msg:
+              details += f", message={msg}"
+
+          print(f"::error::{hint} ({details})")
+          sys.exit(1)
+          PY
