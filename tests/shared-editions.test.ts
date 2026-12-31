@@ -324,12 +324,16 @@ describe('Shared edition validation & canonicalization', () => {
       sourcesSummary: [],
       collectedCount: 12,
       duplicatesRemoved: 1,
-    });
+    }, 2);
 
     assert.equal(draft.id, '2026-12-28');
     assert.equal(draft.isoDate, '2026-12-28');
     assert.equal(draft.status, 'draft');
-    assert.equal(draft.issueNumber, 'ISSUE 2026-12-28');
+    assert.equal(draft.issueNumber, '002');
+    assert.ok(
+      draft.totalReadMinutes >= 8 && draft.totalReadMinutes <= 10,
+      `Expected 8-10 min reading duration, got ${draft.totalReadMinutes}`
+    );
   });
 });
 

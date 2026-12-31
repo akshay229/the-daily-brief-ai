@@ -122,10 +122,67 @@ export function canonicalizeUrl(rawUrl: string): string {
   return result.toLowerCase();
 }
 
+const ISO_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_DATETIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:?\d{2})?$/i;
+
+/**
+ * Parses an original publisher RSS/Atom timestamp into a canonical UTC ISO-8601 string.
+ * Rejects missing, malformed, rolled-over calendar dates (e.g. Feb 31), and ISO datetimes
+ * missing an explicit timezone designator so server local time can never shift dates.
+ */
 export function normalizeDate(rawDate: string | undefined): string | null {
   if (!rawDate) return null;
   const cleaned = sanitizeFeedText(rawDate, 100);
   if (!cleaned) return null;
+
+  // Date-only ISO strings (YYYY-MM-DD) lack an exact time-of-day; do not fabricate one
+  if (ISO_DATE_ONLY_RE.test(cleaned)) {
+    return null;
+  }
+
+  const isoMatch = cleaned.match(ISO_DATETIME_RE);
+  if (isoMatch) {
+    const [, yStr, mStr, dStr, hhStr, mmStr, ssStr = '0', , tz] = isoMatch;
+    if (!tz) {
+      // Missing timezone indicator — refuse to guess server local timezone
+      return null;
+    }
+    const y = Number(yStr);
+    const m = Number(mStr);
+    const d = Number(dStr);
+    const hh = Number(hhStr);
+    const mm = Number(mmStr);
+    const ss = Number(ssStr);
+    const checkDate = new Date(Date.UTC(y, m - 1, d, hh, mm, ss));
+    if (
+      checkDate.getUTCFullYear() !== y ||
+      checkDate.getUTCMonth() !== m - 1 ||
+      checkDate.getUTCDate() !== d ||
+      checkDate.getUTCHours() !== hh ||
+      checkDate.getUTCMinutes() !== mm ||
+      checkDate.getUTCSeconds() !== ss
+    ) {
+      return null;
+    }
+    const normalizedIso =
+      tz.toUpperCase() === 'Z'
+        ? cleaned.replace(' ', 'T').replace(/z$/i, 'Z')
+        : cleaned
+            .replace(' ', 'T')
+            .replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+    const ms = Date.parse(normalizedIso);
+    return Number.isNaN(ms) ? null : new Date(ms).toISOString();
+  }
+
+  // RFC-822 / HTTP-date timestamps (e.g. "Wed, 30 Dec 2026 11:18:12 EST" or "+0000" / "GMT")
+  const hasExplicitTz =
+    /\b(?:GMT|UTC|UT|Z|EST|EDT|CST|CDT|MST|MDT|PST|PDT)\b/i.test(cleaned) ||
+    /[+-]\d{2}:?\d{2}\s*$/.test(cleaned);
+  if (!hasExplicitTz) {
+    return null;
+  }
+
   const ms = Date.parse(cleaned);
   if (Number.isNaN(ms)) return null;
   return new Date(ms).toISOString();
@@ -177,10 +234,11 @@ export function parseFeedXml(
     : /<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi;
 
   const articles: CollectedArticle[] = [];
+  const parseScanLimit = Math.max(maxItems, 50);
   let match: RegExpExecArray | null;
   let index = 0;
 
-  while ((match = blockRegex.exec(xml)) !== null && articles.length < maxItems) {
+  while ((match = blockRegex.exec(xml)) !== null && articles.length < parseScanLimit) {
     const block = match[1] ?? '';
     const headline = sanitizeFeedText(extractTagContent(block, ['title']), 240);
     const rawLink = isAtom
@@ -217,7 +275,14 @@ export function parseFeedXml(
     });
   }
 
-  return articles;
+  // Always retain the newest items first in case a feed lists pinned or out-of-order entries
+  articles.sort((a, b) => {
+    const timeA = a.publishedAt ? Date.parse(a.publishedAt) : -1;
+    const timeB = b.publishedAt ? Date.parse(b.publishedAt) : -1;
+    return timeB - timeA;
+  });
+
+  return articles.slice(0, maxItems);
 }
 
 function headlineTokens(headline: string): Set<string> {

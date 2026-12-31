@@ -1,11 +1,16 @@
 import { ArrowLeft, Check, Printer, RefreshCw } from 'lucide-react';
 import type { Edition } from '../types/edition';
-import { formatSavedTimestamp } from '../utils/editions';
+import {
+  formatIssueNumberDisplay,
+  PUBLIC_EDITORIAL_TRANSPARENCY_NOTICE,
+} from '../utils/editions';
 
 interface MastheadProps {
   edition: Edition;
+  displayIssueNumber?: string;
   isDefaultEdition?: boolean;
   hasGeneratedEditions?: boolean;
+  canGenerate?: boolean;
   isRead: boolean;
   onToggleRead: () => void;
   onReturnToCurrent: () => void;
@@ -15,8 +20,10 @@ interface MastheadProps {
 
 export function Masthead({
   edition,
+  displayIssueNumber,
   isDefaultEdition,
   hasGeneratedEditions = false,
+  canGenerate = false,
   isRead,
   onToggleRead,
   onReturnToCurrent,
@@ -38,7 +45,7 @@ export function Masthead({
             {edition.sampleLabel}
           </span>
           <span aria-hidden="true">·</span>
-          <span>Issue No. {edition.issueNumber}</span>
+          <span>Issue No. {displayIssueNumber ?? formatIssueNumberDisplay(edition.issueNumber)}</span>
           <span aria-hidden="true">·</span>
           <span>
             {edition.dayOfWeek}, {edition.dateLabel}
@@ -58,14 +65,16 @@ export function Masthead({
               {hasGeneratedEditions ? 'Latest edition' : 'Latest sample edition'}
             </button>
           )}
-          <button
-            type="button"
-            onClick={onOpenGenerator}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1B365D] dark:text-[#8EB2E6] hover:underline underline-offset-4 cursor-pointer whitespace-nowrap"
-          >
-            <RefreshCw className="w-3 h-3" aria-hidden="true" />
-            Generate New Edition
-          </button>
+          {canGenerate && (
+            <button
+              type="button"
+              onClick={onOpenGenerator}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1B365D] dark:text-[#8EB2E6] hover:underline underline-offset-4 cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className="w-3 h-3" aria-hidden="true" />
+              Generate New Edition
+            </button>
+          )}
           <button
             type="button"
             onClick={onOpenArchive}
@@ -94,31 +103,9 @@ export function Masthead({
         {isGenerated ? (
           <p className="leading-relaxed">
             <strong className="font-semibold text-[#141413] dark:text-[#EAE8E3]">
-              Transparency notice:
+              Editorial transparency:
             </strong>{' '}
-            {edition.status === 'published' && edition.publishedAt
-              ? `Published ${formatSavedTimestamp(edition.publishedAt)}`
-              : `Generated ${edition.generatedAt ? formatSavedTimestamp(edition.generatedAt) : 'recently'}`}{' '}
-            from {edition.collectedCount ?? 'verified'} public AI &amp; technology RSS{' '}
-            {typeof edition.eventsMergedCount === 'number' && edition.eventsMergedCount > 0
-              ? `events (${edition.eventsMergedCount} overlapping report${
-                  edition.eventsMergedCount === 1 ? '' : 's'
-                } merged`
-              : 'items'}
-            {typeof edition.historySkippedCount === 'number' && edition.historySkippedCount > 0
-              ? `${
-                  typeof edition.eventsMergedCount === 'number' && edition.eventsMergedCount > 0
-                    ? ', '
-                    : ' ('
-                }${edition.historySkippedCount} recent repeat${
-                  edition.historySkippedCount === 1 ? '' : 's'
-                } skipped)`
-              : typeof edition.eventsMergedCount === 'number' && edition.eventsMergedCount > 0
-              ? ')'
-              : ''}
-            . News reporting comes from each linked original publisher; AI-generated summaries,
-            analysis, and educational content may contain errors—verify important details at the
-            source.
+            {PUBLIC_EDITORIAL_TRANSPARENCY_NOTICE}
           </p>
         ) : (
           <p className="leading-relaxed">

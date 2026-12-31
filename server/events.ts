@@ -125,6 +125,30 @@ const EVENT_SYNONYM_ROOTS: Record<string, string> = {
   release: 'launch',
   releases: 'launch',
   released: 'launch',
+  apologize: 'apolog',
+  apologizes: 'apolog',
+  apologized: 'apolog',
+  apologizing: 'apolog',
+  apologise: 'apolog',
+  apologises: 'apolog',
+  apologised: 'apolog',
+  apologising: 'apolog',
+  apology: 'apolog',
+  criticize: 'critic',
+  criticizes: 'critic',
+  criticized: 'critic',
+  criticise: 'critic',
+  criticises: 'critic',
+  criticised: 'critic',
+  boss: 'chief',
+  exec: 'chief',
+  executive: 'chief',
+  breach: 'hack',
+  breached: 'hack',
+  hacked: 'hack',
+  hacker: 'hack',
+  hackers: 'hack',
+  hacks: 'hack',
 };
 
 /**
@@ -149,6 +173,11 @@ export function stemEventToken(word: string): string {
   }
   let w = lower;
   if (w.length <= 3) return w;
+
+  // Normalize British -is(e/ed/es/ing) to American -iz- before suffix stripping
+  if (/(is(?:e|es|ed|ing))$/.test(w) && w.length > 6) {
+    w = w.replace(/is(e|es|ed|ing)$/, 'iz$1');
+  }
 
   if (w.endsWith('ies') && w.length > 4) {
     w = `${w.slice(0, -3)}y`;

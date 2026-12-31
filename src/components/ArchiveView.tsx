@@ -1,7 +1,11 @@
 import { useState } from 'react';
 import { ArrowRight, Bookmark, Check, Search, Trash2 } from 'lucide-react';
 import type { Edition, SavedQuizResult, SavedStoryRef } from '../types/edition';
-import { filterEditions, type ArchiveFilterMode } from '../utils/editions';
+import {
+  filterEditions,
+  formatIssueNumberDisplay,
+  type ArchiveFilterMode,
+} from '../utils/editions';
 
 interface ArchiveViewProps {
   editions: Edition[];
@@ -9,6 +13,7 @@ interface ArchiveViewProps {
   readEditionIds: string[];
   savedStories: SavedStoryRef[];
   quizResults: Record<string, SavedQuizResult>;
+  issueNumberMap?: Map<string, string>;
   canDeleteGenerated?: boolean;
   onSelectEdition: (editionId: string) => void;
   onRemoveSavedStory: (storyId: string) => void;
@@ -21,6 +26,7 @@ export function ArchiveView({
   readEditionIds,
   savedStories,
   quizResults,
+  issueNumberMap,
   canDeleteGenerated = false,
   onSelectEdition,
   onRemoveSavedStory,
@@ -45,9 +51,9 @@ export function ArchiveView({
             Editions Archive
           </h1>
           <p className="mt-3 text-[15px] leading-relaxed text-[#52514C] dark:text-[#B4B2AA] max-w-2xl">
-            Browse, search, filter, and reopen published editions from the shared archive. Preserved
-            fictional sample issues stay separate from official published editions, and automated
-            daily scheduling is not enabled.
+            {editions.some((e) => e.editionType === 'sample')
+              ? 'Browse, search, filter, and reopen published editions from the shared archive. Sample preview issues are shown only until official editions are published.'
+              : 'Browse, search, filter, and reopen past official published editions from the shared archive.'}
           </p>
         </div>
       </div>
@@ -136,11 +142,13 @@ export function ArchiveView({
               >
                 <div className="md:col-span-3 space-y-1 text-xs text-[#52514C] dark:text-[#AEACA4] tabular-nums">
                   <p className="font-semibold text-[#1B365D] dark:text-[#8EB2E6]">
-                    Issue No. {edition.issueNumber}
+                    Issue No.{' '}
+                    {issueNumberMap?.get(edition.id) ??
+                      formatIssueNumberDisplay(edition.issueNumber)}
                     {isLatestGenerated
-                      ? ' · Latest AI Edition'
+                      ? ' · Latest Edition'
                       : isGenerated
-                      ? ' · AI Edition'
+                      ? ' · Official Edition'
                       : edition.isCurrent
                       ? ' · Fictional Sample'
                       : ' · Previous Fictional Sample'}

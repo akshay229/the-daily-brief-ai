@@ -1,10 +1,15 @@
 import { Bookmark, ExternalLink } from 'lucide-react';
 import type { EditionType, NewsStory, SavedStoryRef } from '../types/edition';
-import { formatShortDate, isSafeExternalHttpUrl } from '../utils/editions';
+import {
+  formatPublicationTimestampUtc,
+  isSafeExternalHttpUrl,
+  isStoryOlderThan24h,
+} from '../utils/editions';
 import { EditorialImage } from './EditorialImage';
 
 interface BriefingSectionProps {
   editionType: EditionType;
+  editionGeneratedAt?: string;
   stories: NewsStory[];
   savedStories: SavedStoryRef[];
   onToggleSaveStory: (story: NewsStory) => void;
@@ -50,6 +55,7 @@ function hasDistinctOriginalHeadline(story: NewsStory): boolean {
 
 export function BriefingSection({
   editionType,
+  editionGeneratedAt,
   stories,
   savedStories,
   onToggleSaveStory,
@@ -82,7 +88,7 @@ export function BriefingSection({
         </div>
         <p className="text-xs text-[#52514C] dark:text-[#AEACA4] tabular-nums">
           {isGenerated
-            ? `${stories.length} RSS-attributed stories · AI-generated analysis separated`
+            ? `${stories.length} stories · AI-generated analysis identified`
             : `${stories.length} fictional sample stories`}
         </p>
       </div>
@@ -102,7 +108,15 @@ export function BriefingSection({
               {lead.source.publication}
             </span>
             <span aria-hidden="true">·</span>
-            <span>Published {formatShortDate(lead.source.publishedAt)}</span>
+            <span>Published {formatPublicationTimestampUtc(lead.source.publishedAt)}</span>
+            {isStoryOlderThan24h(lead.source.publishedAt, editionGeneratedAt) && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-semibold text-[#7C4D0C] dark:text-[#FDE68A]">
+                  Older story (24–48h fallback)
+                </span>
+              </>
+            )}
             <span aria-hidden="true">·</span>
             <span>{lead.readingTimeMinutes} min read</span>
           </div>
@@ -127,7 +141,8 @@ export function BriefingSection({
                   What the source reported
                 </p>
                 <p className="mt-1 text-xs text-[#6E6C65] dark:text-[#9A9890]">
-                  Reported by {lead.source.publication} · {formatShortDate(lead.source.publishedAt)}
+                  Reported by {lead.source.publication} ·{' '}
+                  {formatPublicationTimestampUtc(lead.source.publishedAt)}
                 </p>
                 <p className="mt-3.5 text-base sm:text-[17px] leading-[1.74] text-[#22211E] dark:text-[#DDDAD3]">
                   {lead.summary}
@@ -292,7 +307,15 @@ export function BriefingSection({
                     {story.source.publication}
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span>{formatShortDate(story.source.publishedAt)}</span>
+                  <span>Published {formatPublicationTimestampUtc(story.source.publishedAt)}</span>
+                  {isStoryOlderThan24h(story.source.publishedAt, editionGeneratedAt) && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-semibold text-[#7C4D0C] dark:text-[#FDE68A]">
+                        Older story (24–48h fallback)
+                      </span>
+                    </>
+                  )}
                   <span aria-hidden="true">·</span>
                   <span>{story.readingTimeMinutes} min read</span>
                 </div>

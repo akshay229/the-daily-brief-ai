@@ -94,6 +94,32 @@ const SAMPLE_ARTICLES: CollectedArticle[] = [
   },
 ];
 
+// Genuine AI & technology counterparts preserving the same URLs, publishers, and timestamps
+// for generation pipeline tests now that strict editorial quality filtering is enforced.
+const AI_TECH_TEST_ARTICLES: CollectedArticle[] = [
+  {
+    ...SAMPLE_ARTICLES[0],
+    category: 'Software & Infrastructure',
+    headline: 'City leaders deploy AI signaling software across cross-border rail network',
+    description:
+      'Transport ministers approved shared AI scheduling upgrades and cybersecurity audits across three major rail corridors to cut delays.',
+  },
+  {
+    ...SAMPLE_ARTICLES[1],
+    category: 'Technology & Society',
+    headline: 'Public libraries expand rural AI literacy and broadband cloud computing access',
+    description:
+      'Dozens of county systems deployed encrypted loaner hotspots and software learning kits to expand digital infrastructure for students.',
+  },
+  {
+    ...SAMPLE_ARTICLES[2],
+    category: 'Robotics & Research',
+    headline: 'NASA releases open-source machine learning dataset for autonomous lunar robots',
+    description:
+      'Peer-reviewed readings help robotics engineers train autonomous navigation sensors and hardware seals for future planetary surface probes.',
+  },
+];
+
 function buildValidModelOutput(urls = SAMPLE_ARTICLES.map((a) => a.url)) {
   return {
     stories: [
@@ -440,8 +466,9 @@ describe('Source validation & generation error handling', () => {
         err.code === 'INSUFFICIENT_ARTICLES'
     );
 
+    const fixtureNow = Date.parse('2026-12-28T12:00:00.000Z');
     await assert.rejects(
-      () => generateEditionFromArticles(SAMPLE_ARTICLES, [], { apiKey: '' }),
+      () => generateEditionFromArticles(AI_TECH_TEST_ARTICLES, [], { apiKey: '', nowMs: fixtureNow }),
       (err: unknown) =>
         err instanceof GenerationError &&
         err.statusCode === 503 &&
@@ -462,9 +489,10 @@ describe('Source validation & generation error handling', () => {
 
     await assert.rejects(
       () =>
-        generateEditionFromArticles(SAMPLE_ARTICLES, [], {
+        generateEditionFromArticles(AI_TECH_TEST_ARTICLES, [], {
           aiClient: rateLimitClient,
           maxAttempts: 2,
+          nowMs: fixtureNow,
         }),
       (err: unknown) =>
         err instanceof GenerationError && err.statusCode === 429 && err.code === 'RATE_LIMITED'
@@ -483,11 +511,11 @@ describe('Source validation & generation error handling', () => {
     } as unknown as NonNullable<Parameters<typeof generateEditionFromArticles>[2]>['aiClient'];
 
     const result = await generateEditionFromArticles(
-      SAMPLE_ARTICLES,
+      AI_TECH_TEST_ARTICLES,
       [
         { sourceId: 'bbc-world', publisher: 'BBC News', name: 'BBC News — World', succeeded: true, itemCount: 5 },
       ],
-      { aiClient: mockClient }
+      { aiClient: mockClient, nowMs: Date.parse('2026-12-28T12:00:00.000Z') }
     );
 
     const mapped = mapGeneratedResponseToEdition(
@@ -797,7 +825,7 @@ describe('Cross-edition repetition prevention', () => {
       },
     } as unknown as NonNullable<Parameters<typeof generateEditionFromArticles>[2]>['aiClient'];
 
-    const recovered = await generateEditionFromArticles(SAMPLE_ARTICLES, [], {
+    const recovered = await generateEditionFromArticles(AI_TECH_TEST_ARTICLES, [], {
       aiClient: retryMock,
       contentHistory: history,
       nowMs: NOW,
@@ -818,7 +846,7 @@ describe('Cross-edition repetition prevention', () => {
 
     await assert.rejects(
       () =>
-        generateEditionFromArticles(SAMPLE_ARTICLES, [], {
+        generateEditionFromArticles(AI_TECH_TEST_ARTICLES, [], {
           aiClient: alwaysRepeatMock,
           contentHistory: history,
           nowMs: NOW,
@@ -1030,12 +1058,13 @@ describe('Event-level deduplication', () => {
       canonicalUrl: 'https://www.npr.org/2026/12/28/megaspeed-b',
       publishedAt: '2026-12-28T06:45:00.000Z',
     };
-    const event2: CollectedArticle = SAMPLE_ARTICLES[2];
+    const event2: CollectedArticle = AI_TECH_TEST_ARTICLES[2];
 
     // 3 articles, but only 2 distinct events -> must fail clearly with INSUFFICIENT_UNIQUE_EVENTS
     await assert.rejects(
       () =>
         generateEditionFromArticles([event1a, event1b, event2], [], {
+          nowMs: Date.parse('2026-12-28T12:00:00.000Z'),
           aiClient: {
             interactions: { create: async () => ({ output_text: '{}' }) },
           } as unknown as NonNullable<Parameters<typeof generateEditionFromArticles>[2]>['aiClient'],
@@ -1348,6 +1377,7 @@ describe('RSS feed selection isolation', () => {
       },
     } as unknown as NonNullable<Parameters<typeof generateEditionFromArticles>[2]>['aiClient'];
 
+    const fixtureNow = Date.parse('2026-12-28T12:00:00.000Z');
     const generated = await generateEditionFromArticles(
       nprArticles,
       [
@@ -1359,7 +1389,7 @@ describe('RSS feed selection isolation', () => {
           itemCount: 3,
         },
       ],
-      { aiClient: mockClient }
+      { aiClient: mockClient, nowMs: fixtureNow }
     );
     assert.equal(generated.edition.stories.length, 3);
     assert.ok(generated.edition.stories.every((s) => s.publisher === 'NPR'));
@@ -1379,6 +1409,7 @@ describe('RSS feed selection isolation', () => {
       () =>
         generateEditionFromArticles([nprArticles[0], duplicateNprEvent, nprArticles[1]], [], {
           aiClient: mockClient,
+          nowMs: fixtureNow,
         }),
       (err: unknown) =>
         err instanceof GenerationError &&

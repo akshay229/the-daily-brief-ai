@@ -18,7 +18,10 @@ import {
 } from '../lib/firebase';
 import type { Edition, GenerationApiResponse, RssSourceInfo } from '../types/edition';
 import {
+  formatArticleAgeLabel,
+  formatPublicationTimestampUtc,
   isSafeExternalHttpUrl,
+  isStoryOlderThan24h,
   mapGeneratedResponseToDraftEdition,
 } from '../utils/editions';
 import {
@@ -61,6 +64,8 @@ export function GenerateEditionModal({
   const [signingIn, setSigningIn] = useState(false);
   const [draftEdition, setDraftEdition] = useState<Edition | null>(null);
   const [error, setError] = useState('');
+  const [allowExtendedFreshness, setAllowExtendedFreshness] = useState(false);
+  const [fallback48hEligibleCount, setFallback48hEligibleCount] = useState<number | null>(null);
   const [sourceDiagnostics, setSourceDiagnostics] = useState<
     Array<{ name: string; succeeded: boolean; itemCount: number; error?: string }>
   >([]);
@@ -81,6 +86,8 @@ export function GenerateEditionModal({
     let cancelled = false;
     setLoadingSources(true);
     setError('');
+    setAllowExtendedFreshness(false);
+    setFallback48hEligibleCount(null);
     setSourceDiagnostics([]);
 
     fetch('/api/sources')
@@ -175,6 +182,7 @@ export function GenerateEditionModal({
     saveSelectedSourceIds(idsToFetch);
     setGenerating(true);
     setError('');
+    setFallback48hEligibleCount(null);
     setSourceDiagnostics([]);
 
     try {
@@ -189,11 +197,16 @@ export function GenerateEditionModal({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${trimmedAdminKey}`,
         },
-        body: JSON.stringify({ sourceIds: idsToFetch, contentHistory: sharedContentHistory }),
+        body: JSON.stringify({
+          sourceIds: idsToFetch,
+          contentHistory: sharedContentHistory,
+          allowExtendedFreshness,
+        }),
       });
 
       const data = (await response.json()) as Partial<GenerationApiResponse> & {
         error?: string;
+        fallback48hEligibleCount?: number;
         diagnostics?: Array<{
           name: string;
           succeeded: boolean;
@@ -206,6 +219,9 @@ export function GenerateEditionModal({
         if (Array.isArray(data.diagnostics)) {
           setSourceDiagnostics(data.diagnostics);
         }
+        if (typeof data.fallback48hEligibleCount === 'number') {
+          setFallback48hEligibleCount(data.fallback48hEligibleCount);
+        }
         throw new Error(
           data.error ??
             'Could not generate a verified draft right now. No fictional stories were created.'
@@ -216,7 +232,10 @@ export function GenerateEditionModal({
         throw new Error('The server returned an incomplete edition payload.');
       }
 
-      const draft = mapGeneratedResponseToDraftEdition(data as GenerationApiResponse);
+      const draft = mapGeneratedResponseToDraftEdition(
+        data as GenerationApiResponse,
+        sharedEditions.length + 1
+      );
       setDraftEdition(draft);
     } catch (err) {
       setError(
@@ -361,11 +380,55 @@ export function GenerateEditionModal({
         {/* Step 2: Inline Draft Review & Explicit Publish */}
         {draftEdition ? (
           <div className="mt-5 space-y-5">
-            <div className="p-3.5 bg-[#F2F5F9] dark:bg-[#1B222C] border border-[#CBD5E1] dark:border-[#2E3B4E] text-xs text-[#1B365D] dark:text-[#C8DBF5] leading-relaxed">
-              <strong>Unpublished draft · {draftEdition.isoDate} (UTC).</strong>{' '}
-              Review the stories and educational content below before publishing. Visitors will only
-              see this edition after you explicitly publish it.
+            <div className="p-3.5 bg-[#F2F5F9] dark:bg-[#1B222C] border border-[#CBD5E1] dark:border-[#2E3B4E] text-xs text-[#1B365D] dark:text-[#C8DBF5] leading-relaxed space-y-1">
+              <p>
+                <strong>
+                  Unpublished draft · Issue No. {draftEdition.issueNumber} · {draftEdition.isoDate}{' '}
+                  (UTC) · {draftEdition.totalReadMinutes} min read.
+                </strong>{' '}
+                Review the stories, original publication timestamps, and educational content below
+                before publishing. Visitors will only see this edition after you explicitly publish
+                it.
+              </p>
+              <p className="text-[11px] opacity-90">
+                Generated {formatPublicationTimestampUtc(draftEdition.generatedAt)} · Freshness
+                window:{' '}
+                {draftEdition.freshnessWindowHours === 48
+                  ? 'Approved 48-hour fallback'
+                  : 'Last 24 hours (strict default)'}
+              </p>
+              <p className="text-[11px] font-mono opacity-85 tabular-nums">
+                Pipeline stats (admin only): {draftEdition.collectedCount ?? 0} qualifying candidate(s)
+                {typeof draftEdition.duplicatesRemoved === 'number'
+                  ? ` · ${draftEdition.duplicatesRemoved} feed dup(s) removed`
+                  : ''}
+                {typeof draftEdition.offTopicSkippedCount === 'number'
+                  ? ` · ${draftEdition.offTopicSkippedCount} off-topic skipped`
+                  : ''}
+                {typeof draftEdition.lowValueSkippedCount === 'number'
+                  ? ` · ${draftEdition.lowValueSkippedCount} low-value skipped`
+                  : ''}
+                {typeof draftEdition.eventsMergedCount === 'number'
+                  ? ` · ${draftEdition.eventsMergedCount} duplicate event(s) merged`
+                  : ''}
+                {typeof draftEdition.historySkippedCount === 'number'
+                  ? ` · ${draftEdition.historySkippedCount} recent repeat(s) skipped`
+                  : ''}
+              </p>
             </div>
+
+            {draftEdition.stories.some((s) =>
+              isStoryOlderThan24h(s.source.publishedAt, draftEdition.generatedAt)
+            ) && (
+              <div
+                role="status"
+                className="p-3.5 bg-[#FDF6E9] dark:bg-[#2A2215] border border-[#E5C98B] dark:border-[#6B5325] text-xs text-[#7C4D0C] dark:text-[#FDE68A] leading-relaxed"
+              >
+                <strong>Fallback window notice:</strong> One or more selected stories were
+                originally published 24–48 hours before generation under your approved fallback
+                window. They are labeled below and will remain labeled in the published edition.
+              </div>
+            )}
 
             {draftDateAlreadyPublished && (
               <div
@@ -383,30 +446,81 @@ export function GenerateEditionModal({
                 Three Selected Briefings
               </h3>
               <ol className="divide-y divide-[#ECEAE2] dark:divide-[#242830]">
-                {draftEdition.stories.map((story, idx) => (
-                  <li key={story.id} className="py-3 space-y-1">
-                    <p className="text-[11px] font-medium text-[#52514C] dark:text-[#9E9C94]">
-                      {idx + 1}. {story.category} · {story.source.publication}
-                    </p>
-                    <p className="font-serif text-base font-semibold text-[#141413] dark:text-[#F5F3EE] leading-snug">
-                      {story.headline}
-                    </p>
-                    <p className="text-xs text-[#45443F] dark:text-[#C5C3BC] leading-relaxed">
-                      {story.summary}
-                    </p>
-                    {isSafeExternalHttpUrl(story.source.url) && (
-                      <a
-                        href={story.source.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-medium text-[#1B365D] dark:text-[#8EB2E6] hover:underline underline-offset-4 pt-0.5"
-                      >
-                        <span>Verify original source</span>
-                        <ExternalLink className="w-3 h-3" aria-hidden="true" />
-                      </a>
-                    )}
-                  </li>
-                ))}
+                {draftEdition.stories.map((story, idx) => {
+                  const isOlder = isStoryOlderThan24h(
+                    story.source.publishedAt,
+                    draftEdition.generatedAt
+                  );
+                  const ageLabel = formatArticleAgeLabel(
+                    story.source.publishedAt,
+                    draftEdition.generatedAt
+                  );
+                  return (
+                    <li key={story.id} className="py-3.5 space-y-1.5">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <p className="text-[11px] font-medium text-[#52514C] dark:text-[#9E9C94]">
+                          {idx + 1}. {story.category} · {story.source.publication}
+                          {story.adminSelection?.pillarLabel
+                            ? ` · ${story.adminSelection.pillarLabel}`
+                            : ''}
+                        </p>
+                        {story.adminSelection && (
+                          <span className="text-[11px] font-semibold font-mono text-[#1B365D] dark:text-[#8EB2E6] tabular-nums">
+                            Score {story.adminSelection.score}/100
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-[#63615B] dark:text-[#A8A69E] tabular-nums">
+                        Published {formatPublicationTimestampUtc(story.source.publishedAt)}
+                        {ageLabel ? ` (${ageLabel} before draft)` : ''}
+                        {isOlder && (
+                          <span className="ml-2 font-semibold text-[#7C4D0C] dark:text-[#FDE68A]">
+                            · Older story (24–48h fallback)
+                          </span>
+                        )}
+                      </p>
+                      <p className="font-serif text-base font-semibold text-[#141413] dark:text-[#F5F3EE] leading-snug">
+                        {story.headline}
+                      </p>
+                      <p className="text-xs text-[#45443F] dark:text-[#C5C3BC] leading-relaxed">
+                        {story.summary}
+                      </p>
+                      {story.adminSelection && (
+                        <div className="mt-1 p-2.5 bg-[#F4F3EE] dark:bg-[#1E2229] border border-[#E2E0D8] dark:border-[#2C313A] text-[11px] text-[#45443F] dark:text-[#C5C3BC] space-y-0.5">
+                          <p>
+                            <span className="font-semibold text-[#141413] dark:text-[#EAE8E3]">
+                              Why selected (admin only):
+                            </span>{' '}
+                            {story.adminSelection.reason}
+                          </p>
+                          {story.adminSelection.breakdown && (
+                            <p className="font-mono text-[10px] text-[#63615B] dark:text-[#9E9C94] tabular-nums">
+                              Significance {story.adminSelection.breakdown.significance}/30 · Impact{' '}
+                              {story.adminSelection.breakdown.impact}/20 · Relevance{' '}
+                              {story.adminSelection.breakdown.relevance}/20 · Education{' '}
+                              {story.adminSelection.breakdown.educationalValue}/15 · Credibility{' '}
+                              {story.adminSelection.breakdown.sourceCredibility}/15
+                              {story.adminSelection.breakdown.penalty > 0
+                                ? ` · Penalty -${story.adminSelection.breakdown.penalty}`
+                                : ''}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                      {isSafeExternalHttpUrl(story.source.url) && (
+                        <a
+                          href={story.source.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-xs font-medium text-[#1B365D] dark:text-[#8EB2E6] hover:underline underline-offset-4 pt-0.5"
+                        >
+                          <span>Verify original source</span>
+                          <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                        </a>
+                      )}
+                    </li>
+                  );
+                })}
               </ol>
             </div>
 
@@ -600,14 +714,36 @@ export function GenerateEditionModal({
               )}
             </div>
 
-            <p className="mt-4 pt-4 border-t border-[#ECEAE2] dark:border-[#242830] text-xs leading-relaxed text-[#63615B] dark:text-[#9E9C94]">
-              <strong>Editorial safeguards:</strong> Cross-edition checks run against{' '}
-              {sharedEditions.length} shared published edition
-              {sharedEditions.length === 1 ? '' : 's'} to avoid repeating stories (
-              {REPETITION_WINDOWS_DAYS.stories}d), learning topics (
-              {REPETITION_WINDOWS_DAYS.learningTopics}d), and vocabulary, facts, or quiz questions (
-              {REPETITION_WINDOWS_DAYS.vocabularyWords}d). Automatic scheduling is disabled.
-            </p>
+            <div className="mt-4 pt-4 border-t border-[#ECEAE2] dark:border-[#242830] space-y-3">
+              <label className="flex items-start gap-2.5 cursor-pointer text-xs text-[#3E3D39] dark:text-[#D5D3CC]">
+                <input
+                  type="checkbox"
+                  checked={allowExtendedFreshness}
+                  disabled={isBusy}
+                  onChange={(e) => {
+                    setAllowExtendedFreshness(e.target.checked);
+                    if (error) setError('');
+                  }}
+                  className="mt-0.5 accent-[#1B365D] dark:accent-[#8EB2E6] shrink-0"
+                />
+                <span className="leading-relaxed">
+                  <strong>Approve 48-hour fallback window</strong> (default is strictly last 24
+                  hours). Only enable this if you explicitly want to allow stories published 24–48
+                  hours ago; older stories will be clearly labeled.
+                </span>
+              </label>
+
+              <p className="text-xs leading-relaxed text-[#63615B] dark:text-[#9E9C94]">
+                <strong>Editorial safeguards:</strong> Only articles published within the last{' '}
+                {allowExtendedFreshness ? '48 hours (admin fallback approved)' : '24 hours'} relative
+                to server UTC time are eligible. Cross-edition checks run against{' '}
+                {sharedEditions.length} shared published edition
+                {sharedEditions.length === 1 ? '' : 's'} to avoid repeating stories (
+                {REPETITION_WINDOWS_DAYS.stories}d), learning topics (
+                {REPETITION_WINDOWS_DAYS.learningTopics}d), and vocabulary, facts, or quiz questions (
+                {REPETITION_WINDOWS_DAYS.vocabularyWords}d). Automatic scheduling is disabled.
+              </p>
+            </div>
 
             <div className="mt-5 pt-4 border-t border-[#ECEAE2] dark:border-[#242830] space-y-4">
               <div>
@@ -690,6 +826,24 @@ export function GenerateEditionModal({
                     ))}
                   </ul>
                 )}
+                {!allowExtendedFreshness &&
+                  typeof fallback48hEligibleCount === 'number' &&
+                  fallback48hEligibleCount >= 3 && (
+                    <div className="pt-2 border-t border-[#E5B8B8]/60 dark:border-[#6B2F31]">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setAllowExtendedFreshness(true);
+                          setError('');
+                        }}
+                        className="text-xs font-semibold underline underline-offset-4 hover:opacity-80 cursor-pointer"
+                      >
+                        Approve 48-hour fallback ({fallback48hEligibleCount} eligible stories
+                        available)
+                      </button>
+                    </div>
+                  )}
               </div>
             )}
 

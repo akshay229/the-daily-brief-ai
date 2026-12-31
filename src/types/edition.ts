@@ -15,6 +15,24 @@ export interface StorySourcePlaceholder {
   isVerifiedExternal?: boolean;
 }
 
+export interface AdminStoryScoreBreakdown {
+  significance: number;
+  impact: number;
+  relevance: number;
+  educationalValue: number;
+  sourceCredibility: number;
+  penalty: number;
+}
+
+export interface AdminStorySelectionMeta {
+  score: number;
+  reason: string;
+  pillarLabel?: string;
+  breakdown?: AdminStoryScoreBreakdown;
+  ageHours?: number;
+  freshnessBand?: 'within_24h' | 'fallback_48h';
+}
+
 export interface NewsStory {
   id: string;
   rank: 'lead' | 'secondary';
@@ -31,6 +49,8 @@ export interface NewsStory {
   figureCaption?: string;
   accentMotif: 'transit' | 'canopy' | 'ledger' | 'coastal' | 'health' | 'civic';
   source: StorySourcePlaceholder;
+  // Admin-only draft review metadata (never persisted to public Firestore editions)
+  adminSelection?: AdminStorySelectionMeta;
 }
 
 export interface LearningTopic {
@@ -101,6 +121,10 @@ export interface Edition {
   duplicatesRemoved?: number;
   eventsMergedCount?: number;
   historySkippedCount?: number;
+  offTopicSkippedCount?: number;
+  lowValueSkippedCount?: number;
+  freshnessWindowHours?: 24 | 48;
+  usedFallbackFreshness?: boolean;
   stories: NewsStory[];
   learningTopic: LearningTopic;
   wordOfTheDay: WordOfTheDay;
@@ -157,6 +181,13 @@ export interface GenerationApiResponse {
       publisher: string;
       sourceUrl: string;
       sourcePublishedAt: string | null;
+      selectionScore?: number;
+      selectionReason?: string;
+      selectionBreakdown?: AdminStoryScoreBreakdown;
+      editorialPillar?: string;
+      editorialPillarLabel?: string;
+      ageHours?: number;
+      freshnessBand?: 'within_24h' | 'fallback_48h';
     }>;
     learningTopic: LearningTopic;
     wordOfTheDay: WordOfTheDay;
@@ -177,6 +208,10 @@ export interface GenerationApiResponse {
   eventsMergedCount?: number;
   historySkippedCount?: number;
   offTopicSkippedCount?: number;
+  lowValueSkippedCount?: number;
+  qualitySkippedReasons?: Record<string, number>;
+  freshnessWindowHours?: 24 | 48;
+  usedFallbackFreshness?: boolean;
 }
 
 export interface SavedQuizResult {

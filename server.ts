@@ -3,8 +3,10 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  buildInsufficientFreshStoriesMessage,
   filterFreshArticles,
-  INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+  filterQualityArticles,
+  resolveFreshnessWindowHours,
 } from './server/editorial.ts';
 import { clusterArticlesByEvent } from './server/events.ts';
 import { GenerationError, generateEditionFromArticles } from './server/generator.ts';
@@ -133,9 +135,38 @@ export function buildApp(options?: BuildAppOptions) {
     const selectedSources = selection.sources;
 
     // Sanitize client-provided history strictly for repetition avoidance (never trusted as news data)
-    const contentHistory = sanitizeContentHistory(
-      (req.body as { contentHistory?: unknown } | undefined)?.contentHistory
-    );
+    const rawBody = req.body as
+      | { contentHistory?: unknown; allowExtendedFreshness?: unknown }
+      | undefined;
+
+    if (
+      rawBody?.allowExtendedFreshness !== undefined &&
+      typeof rawBody.allowExtendedFreshness !== 'boolean'
+    ) {
+      res.status(400).json({
+        error: 'allowExtendedFreshness must be a boolean value when provided.',
+        code: 'INVALID_FRESHNESS_OPTION',
+      });
+      return;
+    }
+
+    const allowExtendedFreshness = rawBody?.allowExtendedFreshness === true;
+    const freshnessWindowHours = resolveFreshnessWindowHours(allowExtendedFreshness);
+    const contentHistory = sanitizeContentHistory(rawBody?.contentHistory);
+
+    const countFallback48hEligible = (articles: CollectedArticle[], nowMs: number): number => {
+      if (allowExtendedFreshness) return 0;
+      const fbFresh = filterFreshArticles(articles, nowMs, { allowExtendedFreshness: true });
+      const fbTech = filterAiTechArticles(fbFresh.eligibleArticles);
+      const fbQuality = filterQualityArticles(fbTech.relevantArticles);
+      const fbUnique = clusterArticlesByEvent(fbQuality.qualifiedArticles);
+      const fbAfterHistory = filterRecentDuplicateArticles(
+        fbUnique.representatives,
+        contentHistory,
+        nowMs
+      );
+      return fbAfterHistory.freshArticles.length;
+    };
 
     isGenerating = true;
     try {
@@ -150,20 +181,43 @@ export function buildApp(options?: BuildAppOptions) {
 
       if (collection.articles.length < 3) {
         res.status(422).json({
-          error: INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+          error: buildInsufficientFreshStoriesMessage({
+            eligibleCount: collection.articles.length,
+            freshnessWindowHours,
+            stage: 'collected',
+          }),
           code: 'INSUFFICIENT_ARTICLES',
+          freshnessWindowHours,
+          eligibleCount: collection.articles.length,
           diagnostics: safeDiagnostics,
           duplicatesRemoved: collection.duplicatesRemoved,
         });
         return;
       }
 
-      // Enforce original publisher date freshness (no future dates, max age 7 days; prefer last 48h)
-      const freshResult = filterFreshArticles(collection.articles, nowMs);
+      // Enforce original publisher timestamp freshness (strict 24h default; 48h ONLY if admin-approved)
+      const freshResult = filterFreshArticles(collection.articles, nowMs, {
+        allowExtendedFreshness,
+      });
       if (freshResult.eligibleArticles.length < 3) {
+        const fallback48hEligibleCount = countFallback48hEligible(collection.articles, nowMs);
         res.status(422).json({
-          error: INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+          error: buildInsufficientFreshStoriesMessage({
+            eligibleCount: freshResult.eligibleArticles.length,
+            freshnessWindowHours,
+            stage: 'fresh',
+            excludedTooOldCount: freshResult.excludedTooOldCount,
+            excludedFutureCount: freshResult.excludedFutureCount,
+            excludedMissingDateCount: freshResult.excludedMissingDateCount,
+            fallback48hEligibleCount,
+          }),
           code: 'INSUFFICIENT_FRESH_ARTICLES',
+          freshnessWindowHours,
+          eligibleCount: freshResult.eligibleArticles.length,
+          fallback48hEligibleCount,
+          excludedTooOldCount: freshResult.excludedTooOldCount,
+          excludedFutureCount: freshResult.excludedFutureCount,
+          excludedMissingDateCount: freshResult.excludedMissingDateCount,
           diagnostics: safeDiagnostics,
           duplicatesRemoved: collection.duplicatesRemoved,
         });
@@ -175,9 +229,25 @@ export function buildApp(options?: BuildAppOptions) {
       );
 
       if (relevantArticles.length < 3) {
+        const fallback48hEligibleCount = countFallback48hEligible(collection.articles, nowMs);
         res.status(422).json({
-          error: INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+          error: buildInsufficientFreshStoriesMessage({
+            eligibleCount: relevantArticles.length,
+            freshnessWindowHours,
+            stage: 'tech',
+            excludedTooOldCount: freshResult.excludedTooOldCount,
+            excludedFutureCount: freshResult.excludedFutureCount,
+            excludedMissingDateCount: freshResult.excludedMissingDateCount,
+            offTopicSkippedCount,
+            fallback48hEligibleCount,
+          }),
           code: 'INSUFFICIENT_TECH_ARTICLES',
+          freshnessWindowHours,
+          eligibleCount: relevantArticles.length,
+          fallback48hEligibleCount,
+          excludedTooOldCount: freshResult.excludedTooOldCount,
+          excludedFutureCount: freshResult.excludedFutureCount,
+          excludedMissingDateCount: freshResult.excludedMissingDateCount,
           diagnostics: safeDiagnostics,
           duplicatesRemoved: collection.duplicatesRemoved,
           offTopicSkippedCount,
@@ -185,16 +255,71 @@ export function buildApp(options?: BuildAppOptions) {
         return;
       }
 
+      const {
+        qualifiedArticles,
+        lowValueSkippedCount,
+        skippedReasons: qualitySkippedReasons,
+      } = filterQualityArticles(relevantArticles);
+
+      if (qualifiedArticles.length < 3) {
+        const fallback48hEligibleCount = countFallback48hEligible(collection.articles, nowMs);
+        res.status(422).json({
+          error: buildInsufficientFreshStoriesMessage({
+            eligibleCount: qualifiedArticles.length,
+            freshnessWindowHours,
+            stage: 'quality',
+            excludedTooOldCount: freshResult.excludedTooOldCount,
+            excludedFutureCount: freshResult.excludedFutureCount,
+            excludedMissingDateCount: freshResult.excludedMissingDateCount,
+            offTopicSkippedCount,
+            lowValueSkippedCount,
+            fallback48hEligibleCount,
+          }),
+          code: 'INSUFFICIENT_QUALITY_ARTICLES',
+          freshnessWindowHours,
+          eligibleCount: qualifiedArticles.length,
+          fallback48hEligibleCount,
+          excludedTooOldCount: freshResult.excludedTooOldCount,
+          excludedFutureCount: freshResult.excludedFutureCount,
+          excludedMissingDateCount: freshResult.excludedMissingDateCount,
+          offTopicSkippedCount,
+          lowValueSkippedCount,
+          qualitySkippedReasons,
+          diagnostics: safeDiagnostics,
+          duplicatesRemoved: collection.duplicatesRemoved,
+        });
+        return;
+      }
+
       const { representatives: uniqueEventArticles, eventsMergedCount } =
-        clusterArticlesByEvent(relevantArticles);
+        clusterArticlesByEvent(qualifiedArticles);
 
       if (uniqueEventArticles.length < 3) {
+        const fallback48hEligibleCount = countFallback48hEligible(collection.articles, nowMs);
         res.status(422).json({
-          error: INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+          error: buildInsufficientFreshStoriesMessage({
+            eligibleCount: uniqueEventArticles.length,
+            freshnessWindowHours,
+            stage: 'unique_events',
+            excludedTooOldCount: freshResult.excludedTooOldCount,
+            excludedFutureCount: freshResult.excludedFutureCount,
+            excludedMissingDateCount: freshResult.excludedMissingDateCount,
+            offTopicSkippedCount,
+            lowValueSkippedCount,
+            eventsMergedCount,
+            fallback48hEligibleCount,
+          }),
           code: 'INSUFFICIENT_UNIQUE_EVENTS',
+          freshnessWindowHours,
+          eligibleCount: uniqueEventArticles.length,
+          fallback48hEligibleCount,
+          excludedTooOldCount: freshResult.excludedTooOldCount,
+          excludedFutureCount: freshResult.excludedFutureCount,
+          excludedMissingDateCount: freshResult.excludedMissingDateCount,
           diagnostics: safeDiagnostics,
           duplicatesRemoved: collection.duplicatesRemoved,
           offTopicSkippedCount,
+          lowValueSkippedCount,
           eventsMergedCount,
         });
         return;
@@ -204,13 +329,33 @@ export function buildApp(options?: BuildAppOptions) {
         filterRecentDuplicateArticles(uniqueEventArticles, contentHistory, nowMs);
 
       if (freshArticles.length < 3) {
+        const fallback48hEligibleCount = countFallback48hEligible(collection.articles, nowMs);
         res.status(422).json({
-          error: INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+          error: buildInsufficientFreshStoriesMessage({
+            eligibleCount: freshArticles.length,
+            freshnessWindowHours,
+            stage: 'after_history',
+            excludedTooOldCount: freshResult.excludedTooOldCount,
+            excludedFutureCount: freshResult.excludedFutureCount,
+            excludedMissingDateCount: freshResult.excludedMissingDateCount,
+            offTopicSkippedCount,
+            lowValueSkippedCount,
+            eventsMergedCount,
+            historySkippedCount,
+            fallback48hEligibleCount,
+          }),
           code: 'INSUFFICIENT_UNIQUE_EVENTS',
+          freshnessWindowHours,
+          eligibleCount: freshArticles.length,
+          fallback48hEligibleCount,
+          excludedTooOldCount: freshResult.excludedTooOldCount,
+          excludedFutureCount: freshResult.excludedFutureCount,
+          excludedMissingDateCount: freshResult.excludedMissingDateCount,
           diagnostics: safeDiagnostics,
           duplicatesRemoved: collection.duplicatesRemoved,
           historySkippedCount,
           offTopicSkippedCount,
+          lowValueSkippedCount,
           eventsMergedCount,
         });
         return;
@@ -219,7 +364,7 @@ export function buildApp(options?: BuildAppOptions) {
       const result = await generateEdition(
         freshArticles as CollectedArticle[],
         collection.diagnostics,
-        { contentHistory, nowMs }
+        { contentHistory, nowMs, allowExtendedFreshness }
       );
       lastGenerationAt = Date.now();
 
@@ -227,11 +372,15 @@ export function buildApp(options?: BuildAppOptions) {
         edition: result.edition,
         generatedAt: result.generatedAt,
         model: result.model,
+        freshnessWindowHours: result.freshnessWindowHours ?? freshnessWindowHours,
+        usedFallbackFreshness: Boolean(result.usedFallbackFreshness),
         sourcesSummary: result.sourcesSummary,
         collectedCount: freshArticles.length,
         duplicatesRemoved: collection.duplicatesRemoved,
         historySkippedCount,
         offTopicSkippedCount,
+        lowValueSkippedCount,
+        qualitySkippedReasons,
         eventsMergedCount,
       });
     } catch (err) {

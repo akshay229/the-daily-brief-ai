@@ -15,7 +15,10 @@ import { SAMPLE_EDITIONS } from '../src/data/editions';
 import {
   calculateQuizScore,
   filterEditions,
+  formatIssueNumberDisplay,
   formatSavedTimestamp,
+  getSequentialIssueNumberMap,
+  PUBLIC_EDITORIAL_TRANSPARENCY_NOTICE,
 } from '../src/utils/editions';
 import {
   loadQuizResults,
@@ -501,23 +504,48 @@ describe('Component SSR smoke checks', () => {
     assert.ok(!html.includes('Generate New Edition'));
   });
 
-  it('shows accurate transparency notice on generated editions and labels latest AI edition in Archive', () => {
+  it('shows clean editorial transparency notice without RSS stats and labels latest official edition in Archive', () => {
     const generatedEdition = {
       ...SAMPLE_EDITIONS[0],
-      id: 'gen-123456',
+      id: '2026-12-31',
+      isoDate: '2026-12-31',
       editionType: 'generated' as const,
-      issueNumber: 'LIVE-001',
+      issueNumber: 'ISSUE 2026-12-31',
       isCurrent: false,
-      sampleLabel: 'AI-Generated Briefing',
-      generatedAt: '2026-12-28T10:00:00.000Z',
-      collectedCount: 12,
+      sampleLabel: 'Official Published Edition',
+      generatedAt: '2026-12-31T08:00:00.000Z',
+      collectedCount: 48,
+      eventsMergedCount: 3,
+      historySkippedCount: 2,
+    };
+    const olderEdition = {
+      ...SAMPLE_EDITIONS[1],
+      id: '2026-12-29',
+      isoDate: '2026-12-29',
+      editionType: 'generated' as const,
+      issueNumber: 'ISSUE 2026-12-29',
+      isCurrent: false,
+      sampleLabel: 'Official Published Edition',
+      generatedAt: '2026-12-29T08:00:00.000Z',
     };
 
-    const mastheadGenerated = renderToStaticMarkup(
+    const issueMap = getSequentialIssueNumberMap([generatedEdition, olderEdition]);
+    assert.equal(issueMap.get('2026-12-29'), '001');
+    assert.equal(issueMap.get('2026-12-31'), '002');
+    // Canonical stored edition IDs remain strictly untouched
+    assert.equal(generatedEdition.id, '2026-12-31');
+    assert.equal(olderEdition.id, '2026-12-29');
+    assert.equal(formatIssueNumberDisplay('ISSUE 2026-12-31'), '2026-12-31');
+    assert.equal(formatIssueNumberDisplay('002'), '002');
+
+    // Public visitor view: no Generate button, clean transparency notice, no RSS counts
+    const mastheadPublic = renderToStaticMarkup(
       React.createElement(Masthead, {
         edition: generatedEdition,
+        displayIssueNumber: issueMap.get(generatedEdition.id),
         isDefaultEdition: true,
         hasGeneratedEditions: true,
+        canGenerate: false,
         isRead: false,
         onToggleRead: () => {},
         onReturnToCurrent: () => {},
@@ -525,24 +553,55 @@ describe('Component SSR smoke checks', () => {
         onOpenGenerator: () => {},
       })
     );
-    assert.ok(mastheadGenerated.includes('Transparency notice:'));
-    assert.ok(mastheadGenerated.includes('may contain errors'));
-    assert.ok(!mastheadGenerated.includes('Preview notice:'));
-    assert.ok(!mastheadGenerated.includes('Latest edition'));
+    assert.ok(mastheadPublic.includes('Issue No. 002'));
+    assert.ok(!mastheadPublic.includes('Issue No. ISSUE'));
+    assert.ok(mastheadPublic.includes('Editorial transparency:'));
+    assert.ok(mastheadPublic.includes(PUBLIC_EDITORIAL_TRANSPARENCY_NOTICE));
+    assert.ok(!mastheadPublic.includes('48 public'));
+    assert.ok(!mastheadPublic.includes('overlapping report'));
+    assert.ok(!mastheadPublic.includes('recent repeat'));
+    assert.ok(!mastheadPublic.includes('Generate New Edition'));
+    assert.ok(!mastheadPublic.includes('Preview notice:'));
+    assert.ok(!mastheadPublic.includes('Latest edition'));
 
-    const archiveWithGenerated = renderToStaticMarkup(
+    // Authenticated admin view: Generate New Edition button visible
+    const mastheadAdmin = renderToStaticMarkup(
+      React.createElement(Masthead, {
+        edition: generatedEdition,
+        displayIssueNumber: issueMap.get(generatedEdition.id),
+        isDefaultEdition: true,
+        hasGeneratedEditions: true,
+        canGenerate: true,
+        isRead: false,
+        onToggleRead: () => {},
+        onReturnToCurrent: () => {},
+        onOpenArchive: () => {},
+        onOpenGenerator: () => {},
+      })
+    );
+    assert.ok(mastheadAdmin.includes('Generate New Edition'));
+
+    // Archive with official editions ONLY (fictional samples hidden) matches sequential numbering
+    const archiveOfficial = renderToStaticMarkup(
       React.createElement(ArchiveView, {
-        editions: [generatedEdition, ...SAMPLE_EDITIONS],
+        editions: [generatedEdition, olderEdition],
         activeEditionId: generatedEdition.id,
         readEditionIds: [],
         savedStories: [],
         quizResults: {},
+        issueNumberMap: issueMap,
+        canDeleteGenerated: false,
         onSelectEdition: () => {},
         onRemoveSavedStory: () => {},
         onDeleteGeneratedEdition: () => {},
       })
     );
-    assert.ok(archiveWithGenerated.includes('Latest AI Edition'));
-    assert.ok(archiveWithGenerated.includes('Fictional Sample'));
+    assert.ok(archiveOfficial.includes('Issue No. 002'));
+    assert.ok(archiveOfficial.includes('Issue No. 001'));
+    assert.ok(!archiveOfficial.includes('Issue No. ISSUE'));
+    assert.ok(archiveOfficial.includes('Latest Edition'));
+    assert.ok(!archiveOfficial.includes('Fictional Sample'));
+    assert.ok(!archiveOfficial.includes('Generate New Edition'));
+    assert.ok(!archiveOfficial.includes('>Remove<'));
   });
 });

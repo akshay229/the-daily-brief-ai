@@ -2,14 +2,23 @@ import { GoogleGenAI } from '@google/genai';
 import type { ContentHistoryPayload } from '../src/types/edition.ts';
 import { createEmptyContentHistory } from '../src/utils/history.ts';
 import {
+  buildInsufficientFreshStoriesMessage,
   checkAvoidablePublisherConcentration,
+  EDITORIAL_PILLAR_LABELS,
   filterFreshArticles,
-  INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+  filterQualityArticles,
+  PRIMARY_FRESHNESS_MS,
+  resolveFreshnessWindowHours,
   selectCandidatesForEditorialDiversity,
+  type EditorialPillar,
+  type EditorialScoreBreakdown,
+  type FreshnessBand,
+  type FreshnessWindowHours,
 } from './editorial.ts';
 import { clusterArticlesByEvent, findIntraEditionEventCollisions } from './events.ts';
 import { findRepetitionViolations, type RepetitionViolation } from './history.ts';
 import { canonicalizeUrl } from './rss.ts';
+import { filterAiTechArticles } from './topic.ts';
 import type { CollectedArticle, FeedFetchDiagnostic } from './types.ts';
 
 export class GenerationError extends Error {
@@ -35,6 +44,14 @@ export interface GeneratedStoryPayload {
   publisher: string;
   sourceUrl: string;
   sourcePublishedAt: string | null;
+  // Admin-only draft review metadata (stripped before public Firestore persistence)
+  selectionScore?: number;
+  selectionReason?: string;
+  selectionBreakdown?: EditorialScoreBreakdown;
+  editorialPillar?: EditorialPillar;
+  editorialPillarLabel?: string;
+  ageHours?: number;
+  freshnessBand?: FreshnessBand;
 }
 
 export interface GeneratedEditionPayload {
@@ -74,6 +91,10 @@ export interface ValidatedEditionResult {
   edition: GeneratedEditionPayload;
   generatedAt: string;
   model: string;
+  freshnessWindowHours: FreshnessWindowHours;
+  usedFallbackFreshness: boolean;
+  lowValueSkippedCount?: number;
+  qualitySkippedReasons?: Record<string, number>;
   sourcesSummary: Array<{
     publisher: string;
     name: string;
@@ -151,19 +172,19 @@ const EDITION_JSON_SCHEMA = {
           },
           readingTimeMinutes: {
             type: 'integer',
-            description: 'Estimated reading time in minutes (2 or 3).',
+            description: 'Estimated reading time in minutes (target 2 minutes per story so the full edition reads in 8–10 minutes).',
           },
           summary: {
             type: 'string',
-            description: 'What happened? Concise neutral summary strictly grounded in the RSS headline and description without inventing facts, quotes, or numbers.',
+            description: 'What happened? Crisp 2–3 sentence neutral summary strictly grounded in the RSS headline and description without inventing facts, quotes, or numbers.',
           },
           whyItMatters: {
             type: 'string',
-            description: 'Why does it matter? Clear AI-authored analytical context explaining broader significance without fabricating events.',
+            description: 'Why does it matter? Concise 1–2 sentence AI-authored analytical context without repeating the summary or fabricating events.',
           },
           whatCanWeLearn: {
             type: 'string',
-            description: 'What can we learn from it? Practical mental model, media-literacy prompt, or civic takeaway for independent thinking.',
+            description: 'What can we learn from it? Concise 1–2 sentence practical mental model or civic takeaway without repeating earlier sentences.',
           },
         },
         required: [
@@ -256,9 +277,9 @@ const SYSTEM_INSTRUCTION = [
   'You are the editor of "The Daily Brief AI", a calm, ten-minute daily newspaper dedicated strictly to artificial intelligence and technology.',
   'STRICT AI, TECHNOLOGY, FRESHNESS & DIVERSITY SCOPE:',
   '1. Select exactly 3 DISTINCT real-world events or developments from the provided RSS feed items. Never pick multiple stories covering the same announcement, lawsuit, incident, product launch, or research paper—even when headlines differ.',
-  '2. Prioritize stories with freshnessBand "last_48_hours" ahead of "last_7_days". Prefer 3 DIFFERENT publishers; avoid selecting all 3 stories from the same publisher when suitable alternatives exist in the provided list. Only select multiple stories from one publisher if fewer than 3 publishers have genuinely relevant stories.',
+  '2. Prioritize stories with freshnessBand "last_24_hours" strictly ahead of any "fallback_24_to_48_hours" stories. Never fabricate or alter publication dates. Among eligible stories, prioritize HIGHEST editorial importance (significance, real-world impact, AI/tech centrality, educational value) over mere recency, and prefer balanced coverage across AI & research, software/cybersecurity, robotics/hardware, and tech business/regulation/society. Prefer distinct publishers when quality is comparable—do not drop a major AI/cybersecurity development just to add a weaker story from another publisher.',
   '3. Every selected story MUST meaningfully cover one of: artificial intelligence and machine learning, AI products and applications, robotics and automation, cybersecurity, computing hardware and semiconductors, technology companies and industry developments, or scientific breakthroughs with a clear technology application.',
-  '4. EXCLUDE unrelated politics, sports, celebrity news, entertainment, general world affairs, and loosely related general health, medical research, nutrition, psychology, or pure science stories UNLESS they have a direct, substantial AI or technology connection.',
+  '4. EXCLUDE unrelated politics, sports, celebrity interviews, entertainment, meme/lifestyle pieces, basic product tutorials/how-to guides, sponsored/promotional posts, and loosely related general health, medical research, nutrition, psychology, or pure science stories UNLESS they have a direct, substantial AI or technology development.',
   'STRICT FACTUAL ACCURACY RULES:',
   '5. Copy each story\'s "sourceUrl" EXACTLY character-for-character from the provided RSS items. Never modify, shorten, or invent a URL.',
   '6. In "summary" (What the source reported), report ONLY facts clearly present in that item\'s RSS headline and description. NEVER invent events, quotes, motives, statistics, percentages, dollar figures, dates, or people.',
@@ -273,6 +294,8 @@ const SYSTEM_INSTRUCTION = [
   '13. Across the 3 questions, cover: (a) comprehension or cause-and-effect from a briefing story, (b) reasoning or nuance grounded in the edition (briefing, Did You Know, or Word of the Day), and (c) practical application of the Learn Something New concept to a short concrete scenario.',
   '14. Every correct answer MUST be fully supported by text present inside this edition—never require outside trivia. Keep explanations concise and clear.',
   '15. Never include markdown formatting, HTML tags, or placeholder text inside string values.',
+  'PACING & LENGTH RULE:',
+  '16. Target 8–10 minutes of total reading time across the full edition (3 stories at ~2 min each, learningTopic at ~2 min, plus concise Word of the Day, Did You Know, and 3-question Quiz). Eliminate unnecessary repetition across summary, whyItMatters, and whatCanWeLearn while keeping full educational value.',
 ].join('\n');
 
 function isNonEmptyString(value: unknown): value is string {
@@ -723,33 +746,105 @@ export async function generateEditionFromArticles(
     maxAttempts?: number;
     contentHistory?: ContentHistoryPayload;
     nowMs?: number;
+    allowExtendedFreshness?: boolean;
   }
 ): Promise<ValidatedEditionResult> {
   const history = options?.contentHistory ?? createEmptyContentHistory();
   const nowMs = options?.nowMs ?? Date.now();
+  const allowExtendedFreshness = options?.allowExtendedFreshness === true;
+  const freshnessWindowHours = resolveFreshnessWindowHours(allowExtendedFreshness);
 
   if (articles.length < 3) {
     throw new GenerationError(
-      INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+      buildInsufficientFreshStoriesMessage({
+        eligibleCount: articles.length,
+        freshnessWindowHours,
+        stage: 'collected',
+      }),
       422,
       'INSUFFICIENT_ARTICLES'
     );
   }
 
-  const fresh = filterFreshArticles(articles, nowMs);
+  const fresh = filterFreshArticles(articles, nowMs, { allowExtendedFreshness });
   if (fresh.eligibleArticles.length < 3) {
+    const fallbackCheck = !allowExtendedFreshness
+      ? filterFreshArticles(articles, nowMs, { allowExtendedFreshness: true })
+      : null;
+    const fbCount = fallbackCheck
+      ? clusterArticlesByEvent(
+          filterQualityArticles(filterAiTechArticles(fallbackCheck.eligibleArticles).relevantArticles)
+            .qualifiedArticles
+        ).representatives.length
+      : undefined;
     throw new GenerationError(
-      INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+      buildInsufficientFreshStoriesMessage({
+        eligibleCount: fresh.eligibleArticles.length,
+        freshnessWindowHours,
+        stage: 'fresh',
+        excludedTooOldCount: fresh.excludedTooOldCount,
+        excludedFutureCount: fresh.excludedFutureCount,
+        excludedMissingDateCount: fresh.excludedMissingDateCount,
+        fallback48hEligibleCount: fbCount,
+      }),
       422,
       'INSUFFICIENT_ARTICLES'
     );
   }
 
-  const { representatives: uniqueEventArticles } = clusterArticlesByEvent(fresh.eligibleArticles);
+  const quality = filterQualityArticles(fresh.eligibleArticles);
+  if (quality.qualifiedArticles.length < 3) {
+    const fallbackCheck = !allowExtendedFreshness
+      ? filterFreshArticles(articles, nowMs, { allowExtendedFreshness: true })
+      : null;
+    const fbCount = fallbackCheck
+      ? clusterArticlesByEvent(
+          filterQualityArticles(filterAiTechArticles(fallbackCheck.eligibleArticles).relevantArticles)
+            .qualifiedArticles
+        ).representatives.length
+      : undefined;
+    throw new GenerationError(
+      buildInsufficientFreshStoriesMessage({
+        eligibleCount: quality.qualifiedArticles.length,
+        freshnessWindowHours,
+        stage: 'quality',
+        excludedTooOldCount: fresh.excludedTooOldCount,
+        excludedFutureCount: fresh.excludedFutureCount,
+        excludedMissingDateCount: fresh.excludedMissingDateCount,
+        lowValueSkippedCount: quality.lowValueSkippedCount,
+        fallback48hEligibleCount: fbCount,
+      }),
+      422,
+      'INSUFFICIENT_QUALITY_ARTICLES'
+    );
+  }
+
+  const { representatives: uniqueEventArticles, eventsMergedCount } = clusterArticlesByEvent(
+    quality.qualifiedArticles
+  );
 
   if (uniqueEventArticles.length < 3) {
+    const fallbackCheck = !allowExtendedFreshness
+      ? filterFreshArticles(articles, nowMs, { allowExtendedFreshness: true })
+      : null;
+    const fbCount = fallbackCheck
+      ? clusterArticlesByEvent(
+          filterQualityArticles(filterAiTechArticles(fallbackCheck.eligibleArticles).relevantArticles)
+            .qualifiedArticles
+        ).representatives.length
+      : undefined;
     throw new GenerationError(
-      INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+      buildInsufficientFreshStoriesMessage({
+        eligibleCount: uniqueEventArticles.length,
+        freshnessWindowHours,
+        stage: 'unique_events',
+        excludedTooOldCount: fresh.excludedTooOldCount,
+        excludedFutureCount: fresh.excludedFutureCount,
+        excludedMissingDateCount: fresh.excludedMissingDateCount,
+        lowValueSkippedCount: quality.lowValueSkippedCount,
+        eventsMergedCount,
+        fallback48hEligibleCount: fbCount,
+      }),
       422,
       'INSUFFICIENT_UNIQUE_EVENTS'
     );
@@ -773,16 +868,25 @@ export async function generateEditionFromArticles(
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
 
-  // Cap prompt payload to top 15 ranked unique events (48h prioritized + publisher diversity)
+  // Cap prompt payload to top 15 ranked unique events (editorial importance first, recency second, balanced pillars)
   const rankedCandidates = selectCandidatesForEditorialDiversity(uniqueEventArticles, {
     maxCandidates: 15,
     nowMs,
+    allowExtendedFreshness,
+    enforceQualityGate: true,
   });
   const candidateArticles = rankedCandidates.map((r) => r.article);
+  const rankedByCanonical = new Map(
+    rankedCandidates.map((r) => [r.article.canonicalUrl, r])
+  );
 
   const candidates = rankedCandidates.map((entry, idx) => ({
     index: idx + 1,
-    freshnessBand: entry.freshnessBand === 'preferred_48h' ? 'last_48_hours' : 'last_7_days',
+    editorialScore: entry.editorialScore,
+    pillar: EDITORIAL_PILLAR_LABELS[entry.pillar],
+    selectionReason: entry.selectionReason,
+    freshnessBand: entry.freshnessBand === 'within_24h' ? 'last_24_hours' : 'fallback_24_to_48_hours',
+    ageHours: entry.ageHours,
     publisher: entry.article.publisher,
     category: entry.article.category,
     headline: entry.article.headline,
@@ -800,8 +904,9 @@ export async function generateEditionFromArticles(
     const exclusionBlock = buildHistoryExclusionBlock(history, retryViolations, diversityHint);
     const userPrompt = [
       `Today's edition generation timestamp (UTC): ${new Date(nowMs).toISOString()}`,
-      'Below are real, freshly collected public AI and technology RSS feed items (headlines, original publication dates, freshnessBand, brief excerpts, and exact original article URLs).',
-      'Select 3 distinct AI or technology stories—prioritizing "last_48_hours" stories and 3 different publishers when alternatives exist—and produce the complete edition JSON following every scope, factual accuracy, educational focus, and quiz quality rule.',
+      `Active freshness window: last ${freshnessWindowHours} hours${allowExtendedFreshness ? ' (administrator-approved 48-hour fallback enabled)' : ' (strict default)'}.`,
+      'Below are real, freshly collected, quality-filtered public AI and technology RSS feed items ranked by editorial importance first (editorialScore 0–100) and recency second (ageHours), balanced across editorial pillars.',
+      'Select the 3 most meaningful, distinct AI or technology developments—prioritizing "last_24_hours" stories strictly ahead of any "fallback_24_to_48_hours" stories, high editorialScore, and balanced pillar diversity—and produce the complete edition JSON following every scope, factual accuracy, educational focus, and quiz quality rule.',
       exclusionBlock ? `\nRECENTLY USED CONTENT — AVOID REPETITION (do not treat as news sources):\n${exclusionBlock}` : '',
       '',
       JSON.stringify(candidates, null, 2),
@@ -873,10 +978,39 @@ export async function generateEditionFromArticles(
         continue;
       }
 
+      // Enrich returned draft payload with deterministic admin-only selection metadata
+      const enrichedStories = validated.stories.map((story) => {
+        const meta = rankedByCanonical.get(canonicalizeUrl(story.sourceUrl));
+        if (!meta) return story;
+        return {
+          ...story,
+          selectionScore: meta.editorialScore,
+          selectionReason: meta.selectionReason,
+          selectionBreakdown: meta.breakdown,
+          editorialPillar: meta.pillar,
+          editorialPillarLabel: EDITORIAL_PILLAR_LABELS[meta.pillar],
+          ageHours: meta.ageHours,
+          freshnessBand: meta.freshnessBand,
+        };
+      });
+
+      const usedFallbackFreshness = enrichedStories.some((story) => {
+        if (!story.sourcePublishedAt) return false;
+        const pubMs = Date.parse(story.sourcePublishedAt);
+        return !Number.isNaN(pubMs) && nowMs - pubMs > PRIMARY_FRESHNESS_MS;
+      });
+
       return {
-        edition: validated,
+        edition: {
+          ...validated,
+          stories: enrichedStories,
+        },
         generatedAt: new Date(nowMs).toISOString(),
         model: modelName,
+        freshnessWindowHours,
+        usedFallbackFreshness,
+        lowValueSkippedCount: quality.lowValueSkippedCount,
+        qualitySkippedReasons: quality.skippedReasons,
         sourcesSummary: diagnostics.map((d) => ({
           publisher: d.publisher,
           name: d.name,

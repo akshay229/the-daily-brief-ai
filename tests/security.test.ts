@@ -20,6 +20,9 @@ import type { CollectedArticle } from '../server/types.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 
+const nowHoursAgo = (hours: number) =>
+  new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+
 const MOCK_AI_TECH_ARTICLES: CollectedArticle[] = [
   {
     id: 'sec-1',
@@ -31,7 +34,7 @@ const MOCK_AI_TECH_ARTICLES: CollectedArticle[] = [
     description: 'Clinicians are testing machine learning software to speed emergency room triage.',
     url: 'https://www.npr.org/2026/12/28/ai-triage',
     canonicalUrl: 'https://www.npr.org/2026/12/28/ai-triage',
-    publishedAt: '2026-12-28T07:00:00.000Z',
+    publishedAt: nowHoursAgo(2),
   },
   {
     id: 'sec-2',
@@ -43,7 +46,7 @@ const MOCK_AI_TECH_ARTICLES: CollectedArticle[] = [
     description: 'Security engineers released urgent software patches to block remote attacks.',
     url: 'https://www.bbc.com/news/browser-patch',
     canonicalUrl: 'https://www.bbc.com/news/browser-patch',
-    publishedAt: '2026-12-28T06:00:00.000Z',
+    publishedAt: nowHoursAgo(4),
   },
   {
     id: 'sec-3',
@@ -55,7 +58,7 @@ const MOCK_AI_TECH_ARTICLES: CollectedArticle[] = [
     description: 'New robot sensors allow safer navigation around human warehouse staff.',
     url: 'https://techcrunch.com/2026/12/28/warehouse-robots',
     canonicalUrl: 'https://techcrunch.com/2026/12/28/warehouse-robots',
-    publishedAt: '2026-12-28T05:00:00.000Z',
+    publishedAt: nowHoursAgo(6),
   },
 ];
 
@@ -184,8 +187,10 @@ describe('HTTP endpoint security, headers, and rate limiting', () => {
           },
           quiz: [],
         },
-        generatedAt: '2026-12-28T12:00:00.000Z',
+        generatedAt: new Date().toISOString(),
         model: DEFAULT_GEMINI_MODEL,
+        freshnessWindowHours: 24 as const,
+        usedFallbackFreshness: false,
         sourcesSummary: [],
       };
     };

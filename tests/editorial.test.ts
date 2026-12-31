@@ -3,15 +3,27 @@ import type { Server } from 'node:http';
 import { afterEach, describe, it } from 'node:test';
 import { buildApp } from '../server.ts';
 import {
+  assessEditorialQuality,
+  buildInsufficientFreshStoriesMessage,
   checkAvoidablePublisherConcentration,
   evaluateArticleFreshness,
   filterFreshArticles,
-  INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE,
+  filterQualityArticles,
+  MIN_EDITORIAL_IMPORTANCE_SCORE,
   selectCandidatesForEditorialDiversity,
 } from '../server/editorial.ts';
+import { clusterArticlesByEvent } from '../server/events.ts';
 import { GenerationError, generateEditionFromArticles } from '../server/generator.ts';
+import { normalizeDate, parseFeedXml } from '../server/rss.ts';
 import { filterAiTechArticles, isAiTechArticle, scoreAiTechRelevance } from '../server/topic.ts';
 import type { CollectedArticle } from '../server/types.ts';
+import {
+  formatArticleAgeLabel,
+  formatPublicationTimestampUtc,
+  isStoryOlderThan24h,
+  mapGeneratedResponseToDraftEdition,
+} from '../src/utils/editions.ts';
+import { buildFirestoreEditionPayload } from '../src/utils/sharedEditionSchema.ts';
 
 const NOW_MS = Date.parse('2026-12-28T18:00:00.000Z');
 const hoursAgo = (h: number) => new Date(NOW_MS - h * 60 * 60 * 1000).toISOString();
@@ -110,21 +122,62 @@ function buildEditionOutput(urls: string[]) {
   };
 }
 
-describe('Editorial freshness rules', () => {
-  it('excludes articles older than 7 days, future-dated articles, and missing/invalid dates', () => {
-    assert.equal(evaluateArticleFreshness(hoursAgo(10), NOW_MS).eligible, true);
-    assert.equal(
-      (evaluateArticleFreshness(hoursAgo(10), NOW_MS) as { band: string }).band,
-      'preferred_48h'
-    );
-    assert.equal(
-      (evaluateArticleFreshness(daysAgo(4), NOW_MS) as { band: string }).band,
-      'eligible_7d'
-    );
+describe('Editorial freshness rules (24h strict default, opt-in 48h fallback)', () => {
+  it('rejects articles older than 24 hours by default and allows 24–48h only when explicitly approved', () => {
+    // 10h old: eligible in 24h default
+    assert.deepEqual(evaluateArticleFreshness(hoursAgo(10), NOW_MS), {
+      eligible: true,
+      band: 'within_24h',
+      ageMs: 10 * 60 * 60 * 1000,
+      publishedMs: NOW_MS - 10 * 60 * 60 * 1000,
+    });
 
-    assert.deepEqual(evaluateArticleFreshness(daysAgo(7.1), NOW_MS), {
+    // 30h old: rejected in default 24h window
+    assert.deepEqual(evaluateArticleFreshness(hoursAgo(30), NOW_MS), {
       eligible: false,
       reason: 'too_old',
+    });
+
+    // 30h old: accepted ONLY when 48h fallback window is explicitly selected
+    assert.deepEqual(evaluateArticleFreshness(hoursAgo(30), NOW_MS, 48), {
+      eligible: true,
+      band: 'fallback_48h',
+      ageMs: 30 * 60 * 60 * 1000,
+      publishedMs: NOW_MS - 30 * 60 * 60 * 1000,
+    });
+
+    // 49h old: rejected even with 48h fallback
+    assert.deepEqual(evaluateArticleFreshness(hoursAgo(49), NOW_MS, 48), {
+      eligible: false,
+      reason: 'too_old',
+    });
+
+    // Exact 24h boundary: eligible; 1ms older: rejected in 24h window
+    const exact24h = new Date(NOW_MS - 24 * 60 * 60 * 1000).toISOString();
+    const past24h = new Date(NOW_MS - 24 * 60 * 60 * 1000 - 1).toISOString();
+    assert.equal(evaluateArticleFreshness(exact24h, NOW_MS, 24).eligible, true);
+    assert.equal((evaluateArticleFreshness(exact24h, NOW_MS, 24) as { band: string }).band, 'within_24h');
+    assert.deepEqual(evaluateArticleFreshness(past24h, NOW_MS, 24), {
+      eligible: false,
+      reason: 'too_old',
+    });
+
+    // Exact 48h boundary: eligible in 48h window; 1ms older: rejected
+    const exact48h = new Date(NOW_MS - 48 * 60 * 60 * 1000).toISOString();
+    const past48h = new Date(NOW_MS - 48 * 60 * 60 * 1000 - 1).toISOString();
+    assert.equal(evaluateArticleFreshness(exact48h, NOW_MS, 48).eligible, true);
+    assert.equal((evaluateArticleFreshness(exact48h, NOW_MS, 48) as { band: string }).band, 'fallback_48h');
+    assert.deepEqual(evaluateArticleFreshness(past48h, NOW_MS, 48), {
+      eligible: false,
+      reason: 'too_old',
+    });
+  });
+
+  it('rejects future timestamps and missing/invalid publication timestamps', () => {
+    const oneMsAhead = new Date(NOW_MS + 1).toISOString();
+    assert.deepEqual(evaluateArticleFreshness(oneMsAhead, NOW_MS), {
+      eligible: false,
+      reason: 'future_date',
     });
     assert.deepEqual(evaluateArticleFreshness(hoursAhead(2), NOW_MS), {
       eligible: false,
@@ -134,32 +187,110 @@ describe('Editorial freshness rules', () => {
       eligible: false,
       reason: 'missing_date',
     });
+    assert.deepEqual(evaluateArticleFreshness(undefined, NOW_MS), {
+      eligible: false,
+      reason: 'missing_date',
+    });
+    assert.deepEqual(evaluateArticleFreshness('', NOW_MS), {
+      eligible: false,
+      reason: 'missing_date',
+    });
     assert.deepEqual(evaluateArticleFreshness('invalid-date', NOW_MS), {
       eligible: false,
       reason: 'missing_date',
     });
+  });
 
-    const filtered = filterFreshArticles(
-      [
-        makeArticle({ id: 'old', publishedAt: daysAgo(8) }),
-        makeArticle({ id: 'future', publishedAt: hoursAhead(3) }),
-        makeArticle({ id: 'missing', publishedAt: null }),
-        makeArticle({ id: 'mid', publishedAt: daysAgo(4) }),
-        makeArticle({ id: 'recent-b', publishedAt: hoursAgo(20) }),
-        makeArticle({ id: 'recent-a', publishedAt: hoursAgo(5) }),
-      ],
-      NOW_MS
+  it('converts timezone-aware RSS timestamps accurately to UTC and rejects ambiguous/rolled-over dates', () => {
+    assert.equal(normalizeDate('Wed, 30 Dec 2026 11:18:12 EST'), '2026-12-30T16:18:12.000Z');
+    assert.equal(normalizeDate('Wed, 30 Dec 2026 21:48:12 +0530'), '2026-12-30T16:18:12.000Z');
+    assert.equal(normalizeDate('2026-12-30T11:18:12-05:00'), '2026-12-30T16:18:12.000Z');
+    assert.equal(normalizeDate('2026-12-30T16:18:12Z'), '2026-12-30T16:18:12.000Z');
+    assert.equal(normalizeDate('Thu, 31 Dec 2026 07:20:23 GMT'), '2026-12-31T07:20:23.000Z');
+
+    // Ambiguous / missing-timezone / date-only / invalid calendar dates must be rejected
+    assert.equal(normalizeDate('2026-12-30T16:18:12'), null);
+    assert.equal(normalizeDate('2026-12-30'), null);
+    assert.equal(normalizeDate('2026-02-31T10:00:00Z'), null);
+    assert.equal(normalizeDate('Wed, 30 Dec 2026 11:18:12'), null);
+
+    // Out-of-order XML items are sorted newest-first before applying maxItems cap
+    const xml = `
+      <rss version="2.0"><channel>
+        <item>
+          <title>Older pinned story about AI</title>
+          <link>https://example.org/older</link>
+          <pubDate>Tue, 29 Dec 2026 08:00:00 GMT</pubDate>
+        </item>
+        <item>
+          <title>Newest breaking AI story</title>
+          <link>https://example.org/newest</link>
+          <pubDate>Wed, 30 Dec 2026 22:00:00 GMT</pubDate>
+        </item>
+        <item>
+          <title>Middle AI story in EST</title>
+          <link>https://example.org/middle</link>
+          <pubDate>Wed, 30 Dec 2026 12:00:00 EST</pubDate>
+        </item>
+      </channel></rss>
+    `;
+    const parsed = parseFeedXml(
+      xml,
+      { id: 'test', publisher: 'TestPub', name: 'TestPub', category: 'AI' },
+      2
     );
-
     assert.deepEqual(
-      filtered.eligibleArticles.map((a) => a.id),
-      ['recent-a', 'recent-b', 'mid']
+      parsed.map((item) => item.url),
+      ['https://example.org/newest', 'https://example.org/middle']
     );
-    assert.equal(filtered.preferredRecentCount, 2);
-    assert.equal(filtered.fallbackAgeCount, 1);
-    assert.equal(filtered.excludedTooOldCount, 1);
-    assert.equal(filtered.excludedFutureCount, 1);
-    assert.equal(filtered.excludedMissingDateCount, 1);
+    assert.equal(parsed[0].publishedAt, '2026-12-30T22:00:00.000Z');
+    assert.equal(parsed[1].publishedAt, '2026-12-30T17:00:00.000Z');
+  });
+
+  it('filters strictly to 24h by default, includes 24–48h only when opted in, and sorts newest-first', () => {
+    const sample = [
+      makeArticle({ id: 'old-3d', publishedAt: daysAgo(3) }),
+      makeArticle({ id: 'fb-36h', publishedAt: hoursAgo(36) }),
+      makeArticle({ id: 'future', publishedAt: hoursAhead(3) }),
+      makeArticle({ id: 'missing', publishedAt: null }),
+      makeArticle({ id: 'recent-20h', publishedAt: hoursAgo(20) }),
+      makeArticle({ id: 'recent-5h', publishedAt: hoursAgo(5) }),
+    ];
+
+    const strict24 = filterFreshArticles(sample, NOW_MS);
+    assert.equal(strict24.freshnessWindowHours, 24);
+    assert.deepEqual(
+      strict24.eligibleArticles.map((a) => a.id),
+      ['recent-5h', 'recent-20h']
+    );
+    assert.equal(strict24.primaryRecentCount, 2);
+    assert.equal(strict24.fallbackAgeCount, 0);
+    assert.equal(strict24.excludedTooOldCount, 2);
+    assert.equal(strict24.excludedFutureCount, 1);
+    assert.equal(strict24.excludedMissingDateCount, 1);
+
+    const approved48 = filterFreshArticles(sample, NOW_MS, { allowExtendedFreshness: true });
+    assert.equal(approved48.freshnessWindowHours, 48);
+    assert.deepEqual(
+      approved48.eligibleArticles.map((a) => a.id),
+      ['recent-5h', 'recent-20h', 'fb-36h']
+    );
+    assert.equal(approved48.primaryRecentCount, 2);
+    assert.equal(approved48.fallbackAgeCount, 1);
+    assert.equal(approved48.excludedTooOldCount, 1);
+  });
+
+  it('formats original UTC timestamps, article ages, and >24h fallback flags cleanly', () => {
+    const genIso = '2026-12-31T08:00:00.000Z';
+    const freshIso = '2026-12-31T01:30:00.000Z';
+    const olderIso = '2026-12-29T20:00:00.000Z';
+
+    assert.equal(formatPublicationTimestampUtc(freshIso), 'Dec 31, 2026, 01:30 UTC');
+    assert.equal(formatPublicationTimestampUtc(null), 'Timestamp unavailable');
+    assert.equal(formatArticleAgeLabel(freshIso, genIso), '6.5h old');
+    assert.equal(formatArticleAgeLabel(olderIso, genIso), '1d 12h old');
+    assert.equal(isStoryOlderThan24h(freshIso, genIso), false);
+    assert.equal(isStoryOlderThan24h(olderIso, genIso), true);
   });
 });
 
@@ -243,49 +374,79 @@ describe('Editorial AI & technology relevance filtering', () => {
 });
 
 describe('Publisher diversity & generation gating', () => {
-  it('prioritizes 48h stories and selects 3 distinct publishers first, falling back gracefully when fewer exist', () => {
+  it('ranks by editorial importance first, recency second, keeps 24h stories ahead of opt-in 48h fallback, and balances pillars', () => {
     const candidates = [
       makeArticle({
-        id: 'tc-1',
+        id: 'bbc-cyber-12h',
+        publisher: 'BBC News',
+        headline: 'Global cyber-attack costs major retailer $647m after hackers breach cloud servers',
+        description:
+          'Security researchers and regulators warned that the ransomware incident disrupts critical supply chain infrastructure and affects millions of customers.',
+        publishedAt: hoursAgo(12),
+      }),
+      makeArticle({
+        id: 'tc-minor-2h',
         publisher: 'TechCrunch',
-        headline: 'OpenAI launches new AI agent tools for business software',
+        headline: 'Startup introduces minor AI software update for small teams',
+        description: 'A software startup shipped an updated assistant button for workspace users.',
         publishedAt: hoursAgo(2),
       }),
       makeArticle({
-        id: 'tc-2',
-        publisher: 'TechCrunch',
-        headline: 'Anthropic ships updated AI coding assistant benchmarks',
-        publishedAt: hoursAgo(3),
+        id: 'mit-research-10h',
+        publisher: 'MIT Technology Review',
+        headline: 'Researchers unveil open-weights AI reasoning model breakthrough with safety benchmarks',
+        description:
+          'Peer-reviewed findings explain the neural network architecture, training methodology, and implications for enterprise governance and alignment.',
+        publishedAt: hoursAgo(10),
       }),
       makeArticle({
-        id: 'bbc-1',
-        publisher: 'BBC News',
-        headline: 'UK cybersecurity center patches critical ransomware flaw',
-        publishedAt: hoursAgo(5),
-      }),
-      makeArticle({
-        id: 'npr-1',
+        id: 'npr-robotics-8h',
         publisher: 'NPR',
-        headline: 'Warehouse robotics firm deploys autonomous pallet movers',
+        headline: 'Industrial robotics firm deploys autonomous factory robots across three plants',
+        description:
+          'New semiconductor sensor arrays and safety protocols let autonomous hardware operate reliably alongside human workers in large manufacturing sectors.',
         publishedAt: hoursAgo(8),
       }),
       makeArticle({
-        id: 'old-guard',
+        id: 'guard-36h',
         publisher: 'The Guardian',
-        headline: 'EU finalizes semiconductor export guidelines for AI chips',
-        publishedAt: daysAgo(4),
+        headline: 'EU finalizes semiconductor export regulation guidelines for AI chips',
+        description:
+          'Lawmakers introduced compliance requirements impacting chipmakers, data centers, and global technology supply chains.',
+        publishedAt: hoursAgo(36),
+      }),
+      makeArticle({
+        id: 'stale-critical-30h',
+        publisher: 'BBC News',
+        headline: 'Critical zero-day ransomware cyber-attack hits global banks causing $2 billion loss',
+        description: 'Emergency encryption patches were shipped worldwide after the breach.',
+        publishedAt: hoursAgo(30),
       }),
     ];
 
-    const ranked = selectCandidatesForEditorialDiversity(candidates, { nowMs: NOW_MS });
-    assert.deepEqual(
-      ranked.slice(0, 3).map((r) => r.article.publisher),
-      ['TechCrunch', 'BBC News', 'NPR']
+    // Strict 24h default excludes 30h and 36h stories regardless of high importance,
+    // and places the 12h high-impact cyberattack well ahead of the 2h minor update
+    const ranked24 = selectCandidatesForEditorialDiversity(candidates, { nowMs: NOW_MS });
+    assert.ok(ranked24.every((r) => r.freshnessBand === 'within_24h'));
+    assert.ok(!ranked24.some((r) => r.article.id === 'stale-critical-30h'));
+    assert.ok(!ranked24.some((r) => r.article.id === 'guard-36h'));
+    assert.ok(
+      ranked24.findIndex((r) => r.article.id === 'bbc-cyber-12h') <
+        ranked24.findIndex((r) => r.article.id === 'tc-minor-2h'),
+      'Expected high-importance 12h cyberattack to outrank minor 2h update'
     );
-    assert.equal(ranked[3].article.publisher, 'TechCrunch');
-    assert.equal(ranked[3].freshnessBand, 'preferred_48h');
-    assert.equal(ranked[4].article.id, 'old-guard');
-    assert.equal(ranked[4].freshnessBand, 'eligible_7d');
+    assert.ok(ranked24[0].editorialScore > ranked24[ranked24.length - 1].editorialScore);
+
+    // With explicit 48h fallback approval, 30h/36h stories appear strictly AFTER all 24h stories
+    const ranked48 = selectCandidatesForEditorialDiversity(candidates, {
+      nowMs: NOW_MS,
+      allowExtendedFreshness: true,
+    });
+    const last24Idx = ranked48.map((r) => r.freshnessBand).lastIndexOf('within_24h');
+    const first48Idx = ranked48.findIndex((r) => r.freshnessBand === 'fallback_48h');
+    assert.ok(first48Idx > last24Idx, '24h stories must precede all 48h fallback stories');
+    assert.equal(ranked48[first48Idx].freshnessBand, 'fallback_48h');
+    assert.equal(ranked48[first48Idx].article.id, 'stale-critical-30h');
 
     // Flags avoidable concentration when 3 publishers exist in pool
     const concentrated = [candidates[0], candidates[1], candidates[0]];
@@ -357,10 +518,29 @@ describe('Publisher diversity & generation gating', () => {
     assert.equal(new Set(result.edition.stories.map((s) => s.publisher)).size, 3);
   });
 
-  it('prevents generation with user-friendly message when fewer than 3 eligible stories remain', async () => {
+  it('prevents generation with actionable counts when fewer than 3 fresh stories remain', async () => {
     const staleArticles = [
-      makeArticle({ id: 'stale-1', publishedAt: daysAgo(10) }),
-      makeArticle({ id: 'stale-2', publishedAt: daysAgo(9) }),
+      makeArticle({
+        id: 'fb-1',
+        publisher: 'TechCrunch',
+        headline: 'OpenAI ships enterprise AI agent permissions framework',
+        description: 'Software teams gain fine-grained tool governance for automated workflows.',
+        publishedAt: hoursAgo(30),
+      }),
+      makeArticle({
+        id: 'fb-2',
+        publisher: 'BBC News',
+        headline: 'Security agencies patch critical ransomware zero-day in cloud routers',
+        description: 'Network vendors shipped emergency firmware updates to block remote exploits.',
+        publishedAt: hoursAgo(32),
+      }),
+      makeArticle({
+        id: 'fb-3',
+        publisher: 'NPR',
+        headline: 'Warehouse robotics firm introduces quieter autonomous pallet movers',
+        description: 'Updated lidar sensors allow safer navigation around human operators.',
+        publishedAt: hoursAgo(34),
+      }),
       makeArticle({ id: 'future-1', publishedAt: hoursAhead(5) }),
     ];
 
@@ -375,12 +555,23 @@ describe('Publisher diversity & generation gating', () => {
       (err: unknown) =>
         err instanceof GenerationError &&
         err.statusCode === 422 &&
-        err.message === INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE
+        err.message.includes('Found only 0 eligible') &&
+        err.message.includes('last 24 hours') &&
+        err.message.includes('3 eligible stories are available within the last 48 hours')
     );
+
+    const expectedFallbackMessage = buildInsufficientFreshStoriesMessage({
+      eligibleCount: 1,
+      freshnessWindowHours: 24,
+      stage: 'fresh',
+      excludedTooOldCount: 4,
+    });
+    assert.ok(expectedFallbackMessage.includes('Found only 1 eligible'));
+    assert.ok(expectedFallbackMessage.includes('4 older than 24h'));
   });
 });
 
-describe('HTTP editorial gate error message', () => {
+describe('HTTP editorial gate error message and 48h fallback opt-in', () => {
   const activeServers: Server[] = [];
 
   afterEach(async () => {
@@ -390,38 +581,80 @@ describe('HTTP editorial gate error message', () => {
     }
   });
 
-  it('returns the exact friendly message when only stale or off-topic medical stories are collected', async () => {
-    let generateCalled = false;
+  it('rejects insufficient 24h stories with counts, validates boolean flag, and permits explicit 48h fallback', async () => {
+    let generateCalls = 0;
+    let lastAllowExtended: boolean | undefined;
+
+    const nowMs = Date.now();
+    const hAgo = (h: number) => new Date(nowMs - h * 60 * 60 * 1000).toISOString();
+
+    const mixedArticles: CollectedArticle[] = [
+      makeArticle({
+        id: 'recent-ai',
+        publisher: 'TechCrunch',
+        headline: 'OpenAI ships enterprise AI safety toolkit',
+        publishedAt: hAgo(4),
+      }),
+      makeArticle({
+        id: 'fb-ai-1',
+        publisher: 'BBC News',
+        headline: 'Security vendors patch critical AI cloud router flaw',
+        publishedAt: hAgo(30),
+      }),
+      makeArticle({
+        id: 'fb-ai-2',
+        publisher: 'NPR',
+        headline: 'Warehouse robotics startup deploys autonomous forklifts',
+        publishedAt: hAgo(36),
+      }),
+      makeArticle({
+        id: 'med-only',
+        publisher: 'ScienceDaily',
+        category: 'AI Research',
+        headline: 'Dietary study examines cholesterol and blood pressure in older adults',
+        description: 'A clinical trial monitored nutrition and vitamins over three years.',
+        publishedAt: hAgo(3),
+      }),
+      makeArticle({
+        id: 'future-ai',
+        headline: 'Future-dated semiconductor launch announcement',
+        publishedAt: new Date(nowMs + 6 * 60 * 60 * 1000).toISOString(),
+      }),
+    ];
+
     const app = buildApp({
       isProduction: false,
       adminApiKey: 'editorial-test-key',
       collectNewsFn: async () => ({
-        articles: [
-          makeArticle({
-            id: 'old-ai',
-            headline: 'Old AI benchmark report from last month',
-            publishedAt: new Date(Date.now() - 12 * 24 * 60 * 60 * 1000).toISOString(),
-          }),
-          makeArticle({
-            id: 'med-only',
-            publisher: 'ScienceDaily',
-            category: 'AI Research',
-            headline: 'Dietary study examines cholesterol and blood pressure in older adults',
-            description: 'A clinical trial monitored nutrition and vitamins over three years.',
-            publishedAt: new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString(),
-          }),
-          makeArticle({
-            id: 'future-ai',
-            headline: 'Future-dated semiconductor launch announcement',
-            publishedAt: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
-          }),
-        ],
+        articles: mixedArticles,
         diagnostics: [],
         duplicatesRemoved: 0,
       }),
-      generateEditionFn: async () => {
-        generateCalled = true;
-        throw new Error('Should not be called');
+      generateEditionFn: async (articles, _diags, opts) => {
+        generateCalls += 1;
+        lastAllowExtended = opts?.allowExtendedFreshness;
+        return {
+          edition: {
+            ...buildEditionOutput(articles.slice(0, 3).map((a) => a.url)),
+            stories: articles.slice(0, 3).map((a, idx) => ({
+              sourceUrl: a.url,
+              publisher: a.publisher,
+              originalHeadline: a.headline,
+              sourcePublishedAt: a.publishedAt,
+              category: 'Artificial Intelligence',
+              headline: `Headline ${idx + 1}`,
+              readingTimeMinutes: 2,
+              summary: 'Summary.',
+              whyItMatters: 'Matters.',
+              whatCanWeLearn: 'Learn.',
+            })),
+          },
+          generatedAt: new Date(nowMs).toISOString(),
+          model: 'gemini-helium',
+          freshnessWindowHours: opts?.allowExtendedFreshness ? 48 : 24,
+          usedFallbackFreshness: Boolean(opts?.allowExtendedFreshness),
+          sourcesSummary: [],
+        };
       },
     });
 
@@ -432,7 +665,20 @@ describe('HTTP editorial gate error message', () => {
     const addr = server.address();
     assert.ok(addr && typeof addr === 'object');
 
-    const res = await fetch(`http://127.0.0.1:${addr.port}/api/editions/generate`, {
+    // 1. Non-boolean allowExtendedFreshness rejected with 400
+    const badRes = await fetch(`http://127.0.0.1:${addr.port}/api/editions/generate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer editorial-test-key',
+      },
+      body: JSON.stringify({ sourceIds: ['techcrunch-ai'], allowExtendedFreshness: 'yes' }),
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal(generateCalls, 0);
+
+    // 2. Default (24h) fails clearly with actionable counts and fallback48hEligibleCount = 3
+    const strictRes = await fetch(`http://127.0.0.1:${addr.port}/api/editions/generate`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -440,10 +686,254 @@ describe('HTTP editorial gate error message', () => {
       },
       body: JSON.stringify({ sourceIds: ['techcrunch-ai'] }),
     });
+    assert.equal(strictRes.status, 422);
+    const strictBody = (await strictRes.json()) as {
+      error?: string;
+      freshnessWindowHours?: number;
+      eligibleCount?: number;
+      fallback48hEligibleCount?: number;
+    };
+    assert.equal(strictBody.freshnessWindowHours, 24);
+    assert.equal(strictBody.eligibleCount, 2);
+    assert.equal(strictBody.fallback48hEligibleCount, 3);
+    assert.ok(strictBody.error?.includes('Found only 2 eligible'));
+    assert.ok(strictBody.error?.includes('last 24 hours'));
+    assert.equal(generateCalls, 0);
 
-    assert.equal(res.status, 422);
-    const body = (await res.json()) as { error?: string };
-    assert.equal(body.error, INSUFFICIENT_ELIGIBLE_STORIES_MESSAGE);
-    assert.equal(generateCalled, false);
+    // 3. Explicit admin approval (allowExtendedFreshness: true) allows the 3 distinct 48h stories
+    const fbRes = await fetch(`http://127.0.0.1:${addr.port}/api/editions/generate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer editorial-test-key',
+      },
+      body: JSON.stringify({ sourceIds: ['techcrunch-ai'], allowExtendedFreshness: true }),
+    });
+    assert.equal(fbRes.status, 200);
+    const fbBody = (await fbRes.json()) as {
+      freshnessWindowHours?: number;
+      usedFallbackFreshness?: boolean;
+    };
+    assert.equal(fbBody.freshnessWindowHours, 48);
+    assert.equal(fbBody.usedFallbackFreshness, true);
+    assert.equal(lastAllowExtended, true);
+    assert.equal(generateCalls, 1);
+  });
+});
+
+describe('Editorial importance scoring & quality filtering', () => {
+  it('excludes celebrity interviews, tutorials, sponsored posts, and meme listicles while ranking cyber and AI research high', () => {
+    const celebrityPiece = makeArticle({
+      id: 'celeb',
+      publisher: 'The Guardian',
+      url: 'https://www.theguardian.com/film/2026/dec/31/actor-interview-ai-movie',
+      headline: '‘Our deep soul need for intimacy gets buried by AI rubble’: Andrew Garfield on cults, daddies and doomsday',
+      description: 'Garfield plays OpenAI head Sam Altman in a new film and talks about vampirism and recipes.',
+      publishedAt: hoursAgo(2),
+    });
+    const tutorialPiece = makeArticle({
+      id: 'howto',
+      publisher: 'TechCrunch',
+      url: 'https://techcrunch.com/2026/12/30/how-to-turn-off-ai-in-your-google-docs/',
+      headline: 'How to get the AI pop-ups in your Google Docs to go away',
+      description: "Here's what you need to do to get those pesky write with Gemini pop-ups to go away.",
+      publishedAt: hoursAgo(2),
+    });
+    const promoPiece = makeArticle({
+      id: 'promo',
+      publisher: 'TechCrunch',
+      headline: 'Best Black Friday AI laptop deals: save $300 with promo code',
+      description: 'Sponsored affiliate gift guide highlighting where to buy discounted AI laptops today.',
+      publishedAt: hoursAgo(1),
+    });
+    const memeListicle = makeArticle({
+      id: 'listicle',
+      publisher: 'The Guardian',
+      headline: 'Seven dumb AI moments in 2026 including a robot kicking a child',
+      description: 'The past year saw bizarre memes and embarrassing chatbot fails.',
+      publishedAt: hoursAgo(3),
+    });
+
+    const cyberStory = makeArticle({
+      id: 'cyber-high',
+      publisher: 'BBC News',
+      headline: 'Woolworths says cyber-attack cost the Australian supermarket giant $647m',
+      description:
+        'The retailer shut down its systems after hackers gained access, disrupting supply chains and affecting millions of consumers.',
+      publishedAt: hoursAgo(14),
+    });
+    const aiResearchStory = makeArticle({
+      id: 'research-high',
+      publisher: 'MIT Technology Review',
+      headline: 'Researchers publish peer-reviewed breakthrough in open-weights AI safety verification',
+      description:
+        'New benchmark analysis and neural network testing standards help developers and regulators measure model reliability across enterprises.',
+      publishedAt: hoursAgo(12),
+    });
+
+    const celebQ = assessEditorialQuality(celebrityPiece);
+    const tutorialQ = assessEditorialQuality(tutorialPiece);
+    const promoQ = assessEditorialQuality(promoPiece);
+    const listicleQ = assessEditorialQuality(memeListicle);
+    const cyberQ = assessEditorialQuality(cyberStory);
+    const researchQ = assessEditorialQuality(aiResearchStory);
+
+    assert.equal(celebQ.excludedLowValue, true);
+    assert.ok(celebQ.qualityFlags.includes('celebrity_culture'));
+    assert.equal(tutorialQ.excludedLowValue, true);
+    assert.ok(tutorialQ.qualityFlags.includes('tutorial_howto'));
+    assert.equal(promoQ.excludedLowValue, true);
+    assert.ok(promoQ.qualityFlags.includes('promotional_sponsored'));
+    assert.equal(listicleQ.excludedLowValue, true);
+    assert.ok(listicleQ.qualityFlags.includes('listicle_roundup'));
+
+    assert.equal(cyberQ.excludedLowValue, false);
+    assert.ok(cyberQ.score >= MIN_EDITORIAL_IMPORTANCE_SCORE + 25);
+    assert.equal(cyberQ.pillar, 'software_cyber');
+    assert.equal(researchQ.excludedLowValue, false);
+    assert.ok(researchQ.score >= MIN_EDITORIAL_IMPORTANCE_SCORE + 25);
+    assert.equal(researchQ.pillar, 'ai_research');
+
+    const filtered = filterQualityArticles([
+      celebrityPiece,
+      tutorialPiece,
+      promoPiece,
+      memeListicle,
+      cyberStory,
+      aiResearchStory,
+    ]);
+    assert.equal(filtered.qualifiedArticles.length, 2);
+    assert.equal(filtered.lowValueSkippedCount, 4);
+  });
+
+  it('merges cross-Atlantic duplicate events (apologizes vs apologises, chief vs boss)', () => {
+    const guardian = makeArticle({
+      id: 'meta-us',
+      publisher: 'The Guardian',
+      headline: 'Meta AI chief apologizes for saying AI is superior to stupid humans, using slur',
+      description: 'Alexandr Wang expressed regret for remarks saying AI might hollow out human society.',
+      publishedAt: hoursAgo(12),
+    });
+    const bbc = makeArticle({
+      id: 'meta-uk',
+      publisher: 'BBC News',
+      headline: "Meta AI boss apologises for using slur and calling humans 'stupid' in leaked audio",
+      description: 'Alexandr Wang apologised for his language in leaked remarks.',
+      publishedAt: hoursAgo(16),
+    });
+    const distinct = makeArticle({
+      id: 'google-hack',
+      publisher: 'BBC News',
+      headline: 'Google says cutting-edge AI code stolen in Christmas hack',
+      description: 'The breach adds to cyber-attacks targeting advanced AI systems.',
+      publishedAt: hoursAgo(20),
+    });
+
+    const clustered = clusterArticlesByEvent([guardian, bbc, distinct]);
+    assert.equal(clustered.representatives.length, 2);
+    assert.equal(clustered.eventsMergedCount, 1);
+  });
+
+  it('stops generation with an actionable 422 error when only low-value fresh stories exist', async () => {
+    const lowValuePool = [
+      makeArticle({
+        id: 'lv-1',
+        url: 'https://www.theguardian.com/film/2026/dec/31/star-ai-chat',
+        headline: 'Actor talks about AI movie role in late-night interview',
+        description: 'Celebrity discusses filmmaking and pop culture.',
+        publishedAt: hoursAgo(2),
+      }),
+      makeArticle({
+        id: 'lv-2',
+        url: 'https://techcrunch.com/2026/12/31/how-to-turn-off-ai-popups/',
+        headline: 'How to turn off AI pop-ups in your document editor',
+        description: 'Quick steps to hide pesky sidebar buttons.',
+        publishedAt: hoursAgo(3),
+      }),
+      makeArticle({
+        id: 'lv-3',
+        headline: 'Ten weird AI memes and fails from this week',
+        description: 'Hilarious moments shared across social media.',
+        publishedAt: hoursAgo(4),
+      }),
+      makeArticle({
+        id: 'lv-4',
+        headline: 'Sponsored AI gadget gift guide with discount codes',
+        description: 'Best Black Friday deals and where to buy.',
+        publishedAt: hoursAgo(5),
+      }),
+    ];
+
+    await assert.rejects(
+      () =>
+        generateEditionFromArticles(lowValuePool, [], {
+          nowMs: NOW_MS,
+          aiClient: {
+            interactions: { create: async () => ({ output_text: '{}' }) },
+          } as unknown as NonNullable<Parameters<typeof generateEditionFromArticles>[2]>['aiClient'],
+        }),
+      (err: unknown) =>
+        err instanceof GenerationError &&
+        err.statusCode === 422 &&
+        err.code === 'INSUFFICIENT_QUALITY_ARTICLES' &&
+        err.message.includes('low-value/superficial')
+    );
+  });
+
+  it('attaches admin selection metadata to unpublished drafts while stripping it from public Firestore payloads', async () => {
+    const s1 = makeArticle({
+      id: 'q1',
+      publisher: 'BBC News',
+      headline: 'Retailer says cyber-attack cost $647m after hackers breached systems',
+      description: 'Major ransomware disruption impacted online shopping and supply chain infrastructure.',
+      publishedAt: hoursAgo(6),
+    });
+    const s2 = makeArticle({
+      id: 'q2',
+      publisher: 'The Guardian',
+      headline: 'Arts sector raises alarm over government AI copyright policy briefing',
+      description: 'Creative industries debated intellectual property law and AI regulation proposals.',
+      publishedAt: hoursAgo(12),
+    });
+    const s3 = makeArticle({
+      id: 'q3',
+      publisher: 'MIT Technology Review',
+      headline: 'Researchers unveil open-weights AI reasoning model benchmark breakthrough',
+      description: 'Peer-reviewed study measures reliability, safety alignment, and inference efficiency.',
+      publishedAt: hoursAgo(10),
+    });
+
+    const mockClient = {
+      interactions: {
+        create: async () => ({
+          output_text: JSON.stringify(buildEditionOutput([s1.url, s2.url, s3.url])),
+        }),
+      },
+    } as unknown as NonNullable<Parameters<typeof generateEditionFromArticles>[2]>['aiClient'];
+
+    const result = await generateEditionFromArticles([s1, s2, s3], [], {
+      aiClient: mockClient,
+      nowMs: NOW_MS,
+    });
+
+    assert.ok(typeof result.edition.stories[0].selectionScore === 'number');
+    assert.ok(Boolean(result.edition.stories[0].selectionReason));
+    assert.ok(Boolean(result.edition.stories[0].selectionBreakdown));
+
+    const draft = mapGeneratedResponseToDraftEdition({
+      ...result,
+      collectedCount: 3,
+      duplicatesRemoved: 0,
+    });
+    assert.ok(draft.stories[0].adminSelection);
+    assert.equal(draft.stories[0].adminSelection.score, result.edition.stories[0].selectionScore);
+
+    // Public Firestore payload MUST NOT contain adminSelection or internal scores
+    const firestorePayload = buildFirestoreEditionPayload(draft, 'admin-uid-123', 'SERVER_TS');
+    const serialized = JSON.stringify(firestorePayload);
+    assert.ok(!serialized.includes('adminSelection'));
+    assert.ok(!serialized.includes('selectionScore'));
+    assert.ok(!serialized.includes('selectionBreakdown'));
+    assert.ok(!serialized.includes('selectionReason'));
   });
 });

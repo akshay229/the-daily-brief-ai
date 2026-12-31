@@ -12,7 +12,13 @@ import { QuizSection } from './components/QuizSection';
 import { SourceModal } from './components/SourceModal';
 import { TopBar } from './components/TopBar';
 import { SAMPLE_EDITIONS } from './data/editions';
-import { isAdminUser, subscribeToAuth, testConnection } from './lib/firebase';
+import {
+  isAdminUser,
+  signInAdminWithGoogle,
+  signOutAdmin,
+  subscribeToAuth,
+  testConnection,
+} from './lib/firebase';
 import type {
   AppView,
   Edition,
@@ -21,6 +27,10 @@ import type {
   SavedStoryRef,
   ThemeMode,
 } from './types/edition';
+import {
+  formatIssueNumberDisplay,
+  getSequentialIssueNumberMap,
+} from './utils/editions';
 import { sortPublishedEditionsDesc } from './utils/sharedEditionSchema';
 import {
   deletePublishedEdition,
@@ -64,17 +74,28 @@ export default function App() {
   const noticeTimerRef = useRef<number | null>(null);
   const [pendingScrollSection, setPendingScrollSection] = useState<string | null>(null);
 
-  const allEditions = useMemo(
-    () => [...publishedEditions, ...SAMPLE_EDITIONS],
+  const hasOfficialEditions = publishedEditions.length > 0;
+
+  // Hide fictional sample editions from public homepage and archive once official editions exist
+  const visibleEditions = useMemo(
+    () => (hasOfficialEditions ? publishedEditions : SAMPLE_EDITIONS),
+    [hasOfficialEditions, publishedEditions]
+  );
+
+  const issueNumberMap = useMemo(
+    () => getSequentialIssueNumberMap(publishedEditions),
     [publishedEditions]
   );
 
-  const defaultEditionId = publishedEditions[0]?.id ?? SAMPLE_EDITIONS[0].id;
+  const defaultEditionId = visibleEditions[0]?.id ?? SAMPLE_EDITIONS[0].id;
 
   const activeEdition =
-    allEditions.find((e) => e.id === activeEditionId) ??
-    publishedEditions[0] ??
+    visibleEditions.find((e) => e.id === activeEditionId) ??
+    visibleEditions[0] ??
     SAMPLE_EDITIONS[0];
+
+  const activeDisplayIssueNumber =
+    issueNumberMap.get(activeEdition.id) ?? formatIssueNumberDisplay(activeEdition.issueNumber);
 
   const isAdmin = isAdminUser(authUser);
 
@@ -259,7 +280,9 @@ export default function App() {
     setActiveEditionId(edition.id);
     setActiveView('edition');
     window.scrollTo({ top: 0, behavior: 'smooth' });
-    showNotice(`Published ${edition.issueNumber} to the shared newspaper archive.`);
+    const seqNum =
+      issueNumberMap.get(edition.id) ?? formatIssueNumberDisplay(edition.issueNumber);
+    showNotice(`Published Issue No. ${seqNum} to the shared newspaper archive.`);
   };
 
   const handleDeletePublishedEdition = async (editionId: string) => {
@@ -288,6 +311,27 @@ export default function App() {
       setHasUserPickedEdition(false);
       setActiveEditionId(publishedEditions[0]?.id ?? SAMPLE_EDITIONS[0].id);
       showNotice('Local reading history, quiz scores, and bookmarks cleared. Published editions remain intact.');
+    }
+  };
+
+  const handleAdminSignIn = async () => {
+    try {
+      await signInAdminWithGoogle();
+      showNotice('Signed in as administrator.');
+    } catch (err) {
+      showNotice(
+        err instanceof Error ? err.message : 'Could not complete administrator sign-in.'
+      );
+    }
+  };
+
+  const handleAdminSignOut = async () => {
+    try {
+      setGeneratorOpen(false);
+      await signOutAdmin();
+      showNotice('Signed out of administrator session.');
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Could not sign out.');
     }
   };
 
@@ -326,11 +370,12 @@ export default function App() {
 
           {activeView === 'archive' ? (
             <ArchiveView
-              editions={allEditions}
+              editions={visibleEditions}
               activeEditionId={activeEdition.id}
               readEditionIds={readEditionIds}
               savedStories={savedStories}
               quizResults={quizResults}
+              issueNumberMap={issueNumberMap}
               canDeleteGenerated={isAdmin}
               onSelectEdition={switchEdition}
               onRemoveSavedStory={handleRemoveSavedStory}
@@ -342,8 +387,10 @@ export default function App() {
             <>
               <Masthead
                 edition={activeEdition}
+                displayIssueNumber={activeDisplayIssueNumber}
                 isDefaultEdition={activeEdition.id === defaultEditionId}
-                hasGeneratedEditions={publishedEditions.length > 0}
+                hasGeneratedEditions={hasOfficialEditions}
+                canGenerate={isAdmin}
                 isRead={readEditionIds.includes(activeEdition.id)}
                 onToggleRead={handleToggleReadEdition}
                 onReturnToCurrent={() => switchEdition(defaultEditionId)}
@@ -351,11 +398,14 @@ export default function App() {
                   setActiveView('archive');
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
-                onOpenGenerator={() => setGeneratorOpen(true)}
+                onOpenGenerator={() => {
+                  if (isAdmin) setGeneratorOpen(true);
+                }}
               />
 
               <BriefingSection
                 editionType={activeEdition.editionType}
+                editionGeneratedAt={activeEdition.generatedAt}
                 stories={activeEdition.stories}
                 savedStories={savedStories}
                 onToggleSaveStory={handleToggleSaveStory}
@@ -380,23 +430,29 @@ export default function App() {
         </main>
 
         <Footer
+          hasOfficialEditions={hasOfficialEditions}
+          isAdmin={isAdmin}
           onOpenLatest={() => switchEdition(defaultEditionId)}
           onOpenArchive={() => {
             setActiveView('archive');
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
           onResetLocalData={handleResetLocalData}
+          onAdminSignIn={handleAdminSignIn}
+          onAdminSignOut={handleAdminSignOut}
         />
 
         <SourceModal story={inspectingStory} onClose={() => setInspectingStory(null)} />
 
-        <GenerateEditionModal
-          open={generatorOpen}
-          sharedEditions={publishedEditions}
-          authUser={authUser}
-          onClose={() => setGeneratorOpen(false)}
-          onEditionPublished={handleEditionPublished}
-        />
+        {isAdmin && (
+          <GenerateEditionModal
+            open={generatorOpen}
+            sharedEditions={publishedEditions}
+            authUser={authUser}
+            onClose={() => setGeneratorOpen(false)}
+            onEditionPublished={handleEditionPublished}
+          />
+        )}
 
         {/* Quiet accessible status confirmation toast */}
         {notice && (
