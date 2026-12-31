@@ -1,6 +1,6 @@
 # Phase 3A: Morning Draft Scheduler Setup (GitHub Actions — Option C)
 
-This workflow (`.github/workflows/morning-draft.yml`) runs **directly inside GitHub Actions** using `npm run draft:morning` (`server/runMorningDraft.ts`). It reuses the exact same server-side modules as the Express application:
+This workflow (`.github/workflows/morning-draft.yml`) runs **directly inside GitHub Actions** using **Bun** (`bun install --frozen-lockfile` against the committed `bun.lock`) and executes `bun run draft:morning` (`server/runMorningDraft.ts`) on Node.js 22. It reuses the exact same server-side modules as the Express application:
 
 - `server/morningDraftRunner.ts` (shared orchestration used by both CLI and `POST /api/scheduled/morning-draft`)
 - `server/sources.ts` & `server/rss.ts` (configured public RSS collection)
@@ -21,11 +21,13 @@ In the GitHub repository hosting `.github/workflows/morning-draft.yml`, open:
 
 Add these **three required repository secrets**:
 
-| Secret Name | Purpose | Notes |
-| --- | --- | --- |
-| `GEMINI_API_KEY` | Server-side Gemini API key used by `server/generator.ts` | Same key configured in Google AI Studio. |
-| `GITHUB_DRAFT_TOKEN` | Fine-grained personal access token for the dedicated private draft repository | Minimum scope: **Contents (Read & write)** on that single private repository only. Rotate before expiration. |
-| `GITHUB_DRAFT_REPO` | Target private draft repository in `owner/repository` format | Do **not** include `https://`, `.git`, or trailing slashes. |
+| Secret Name | Maps To (Env Var) | Purpose | Notes |
+| --- | --- | --- | --- |
+| `GEMINI_API_KEY` | `GEMINI_API_KEY` | Server-side Gemini API key used by `server/generator.ts` | Same key configured in Google AI Studio. |
+| `DRAFT_REPO_TOKEN` | `GITHUB_DRAFT_TOKEN` | Fine-grained personal access token for the dedicated private draft repository | Minimum scope: **Contents (Read & write)** on that single private repository only. Rotate before expiration. |
+| `DRAFT_REPO_NAME` | `GITHUB_DRAFT_REPO` | Target private draft repository in `owner/repository` format | Do **not** include `https://`, `.git`, or trailing slashes. |
+
+*(GitHub reserves secret names starting with `GITHUB_`, so the workflow maps `DRAFT_REPO_TOKEN` → `GITHUB_DRAFT_TOKEN` and `DRAFT_REPO_NAME` → `GITHUB_DRAFT_REPO`. Existing Google AI Studio server secret names are unchanged.)*
 
 ### Optional Repository Variable
 
@@ -57,7 +59,7 @@ Under **Settings → Secrets and variables → Actions → Variables**:
 ## Step-by-Step Setup & Verification
 
 1. **Sync/push the repository** (including `.github/workflows/morning-draft.yml`, `server/morningDraftRunner.ts`, `server/runMorningDraft.ts`, and `package.json`) to the default branch (`main`).
-2. **Add the 3 required secrets** (`GEMINI_API_KEY`, `GITHUB_DRAFT_TOKEN`, `GITHUB_DRAFT_REPO`) under **Settings → Secrets and variables → Actions**.
+2. **Add the 3 required secrets** (`GEMINI_API_KEY`, `DRAFT_REPO_TOKEN`, `DRAFT_REPO_NAME`) under **Settings → Secrets and variables → Actions**.
 3. **Run a manual test** when you are ready to generate one draft:
    - Open the **Actions** tab → **Morning Draft Generator** → **Run workflow**.
    - **Exit code `0` (created):** `Morning draft created (unpublished): dateKey=YYYY-MM-DD, ..., autoPublished=false`

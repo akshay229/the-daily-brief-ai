@@ -1064,7 +1064,7 @@ describe('Phase 3A: Direct morning draft CLI execution (Option C)', () => {
 });
 
 describe('Phase 3A: GitHub Actions morning draft workflow (Option C)', () => {
-  it('runs direct generation via npm run draft:morning, keeps 01:30 UTC cron commented out, prevents overlap, and protects secrets', () => {
+  it('uses Bun with frozen bun.lock, stable action versions, keeps 01:30 UTC cron commented out, prevents overlap, and protects secrets', () => {
     const workflowPath = path.resolve(process.cwd(), '.github/workflows/morning-draft.yml');
     const content = fs.readFileSync(workflowPath, 'utf8');
     const lines = content.split(/\r?\n/);
@@ -1086,21 +1086,31 @@ describe('Phase 3A: GitHub Actions morning draft workflow (Option C)', () => {
     assert.ok(content.includes('concurrency:'));
     assert.ok(content.includes('cancel-in-progress: false'));
 
-    // Direct execution command (no HTTP webhook curl calls)
-    assert.ok(content.includes('npm run draft:morning'));
+    // Supported action versions & Bun package manager with committed bun.lock
+    assert.ok(content.includes('actions/checkout@v7'));
+    assert.ok(content.includes('oven-sh/setup-bun@v2'));
+    assert.ok(content.includes('actions/setup-node@v7'));
+    assert.ok(content.includes('bun install --frozen-lockfile'));
+    assert.ok(content.includes('bun run draft:morning'));
+    assert.ok(!content.includes("cache: 'npm'"));
+    assert.ok(!content.includes('npm ci'));
+    assert.ok(!content.includes('npm run draft:morning'));
     assert.ok(!content.includes('curl '));
 
     // Required secrets via env:, never interpolated directly in run:
+    // Custom secret names avoid GitHub's reserved GITHUB_ prefix while preserving server env var names.
     assert.ok(content.includes('GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}'));
-    assert.ok(content.includes('GITHUB_DRAFT_TOKEN: ${{ secrets.GITHUB_DRAFT_TOKEN }}'));
-    assert.ok(content.includes('GITHUB_DRAFT_REPO: ${{ secrets.GITHUB_DRAFT_REPO }}'));
+    assert.ok(content.includes('GITHUB_DRAFT_TOKEN: ${{ secrets.DRAFT_REPO_TOKEN }}'));
+    assert.ok(content.includes('GITHUB_DRAFT_REPO: ${{ secrets.DRAFT_REPO_NAME }}'));
+    assert.ok(!content.includes('secrets.GITHUB_DRAFT_TOKEN'));
+    assert.ok(!content.includes('secrets.GITHUB_DRAFT_REPO'));
     assert.ok(!content.includes('secrets.DAILY_BRIEF_APP_URL'));
     assert.ok(!content.includes('secrets.SCHEDULER_SECRET'));
     assert.ok(!content.includes('run.app'));
     assert.ok(!content.includes('github_pat_'));
     assert.ok(!content.includes('ghp_'));
 
-    const runStepIdx = content.indexOf('run: npm run draft:morning');
+    const runStepIdx = content.indexOf('run: bun run draft:morning');
     assert.ok(runStepIdx > 0);
     assert.ok(!content.slice(runStepIdx).includes('${{ secrets.'));
   });
