@@ -7,8 +7,9 @@ import { afterEach, describe, it } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { buildApp } from '../server.ts';
-import { DEFAULT_GEMINI_MODEL } from '../server/generator.ts';
+import { DEFAULT_GEMINI_MODEL, GenerationError } from '../server/generator.ts';
 import { GitHubDraftStore, validateRepoSlug } from '../server/githubDraftStore.ts';
+import { executeMorningDraftCli } from '../server/runMorningDraft.ts';
 import {
   DraftStorageError,
   MORNING_DRAFT_SCHEDULE,
@@ -870,8 +871,200 @@ describe('Phase 3A: Admin-only PendingDraftNotice recovery & storage error rende
   });
 });
 
-describe('Phase 3A: GitHub Actions morning draft workflow', () => {
-  it('configures manual dispatch only, keeps 01:30 UTC cron commented out, prevents overlap, and protects secrets', () => {
+describe('Phase 3A: Direct morning draft CLI execution (Option C)', () => {
+  const validEnv = {
+    GEMINI_API_KEY: 'AIzaTEST_GEMINI_SECRET_KEY_123456',
+    GITHUB_DRAFT_TOKEN: TEST_GH_TOKEN,
+    GITHUB_DRAFT_REPO: TEST_REPO,
+  };
+
+  it('creates an unpublished IST draft directly using existing modules and returns exit code 0', async () => {
+    const gh = createMockGitHubRepo();
+    const out: string[] = [];
+    const err: string[] = [];
+    let collectCalls = 0;
+    let generateCalls = 0;
+
+    const exitCode = await executeMorningDraftCli({
+      env: validEnv,
+      draftStore: gh.createStore(),
+      nowMs: FIXED_NOW_MS,
+      collectNewsFn: async () => {
+        collectCalls += 1;
+        return {
+          articles: makeFreshArticles(),
+          diagnostics: [{ sourceId: 'npr-tech', publisher: 'NPR', name: 'NPR — Technology', succeeded: true, itemCount: 3 }],
+          duplicatesRemoved: 0,
+        };
+      },
+      generateEditionFn: async (selected) => {
+        generateCalls += 1;
+        return makeGeneratedResult(selected);
+      },
+      stdout: (line) => out.push(line),
+      stderr: (line) => err.push(line),
+    });
+
+    assert.equal(exitCode, 0);
+    assert.equal(err.length, 0);
+    assert.equal(collectCalls, 1);
+    assert.equal(generateCalls, 1);
+    assert.ok(out.some((line) => line.includes('Morning draft created (unpublished)')));
+    assert.ok(out.some((line) => line.includes(`dateKey=${FIXED_IST_DATE}`)));
+    assert.ok(out.some((line) => line.includes('autoPublished=false')));
+
+    const saved = gh.readParsed<StoredMorningDraftPayload>(`drafts/${FIXED_IST_DATE}.json`);
+    assert.ok(saved);
+    assert.equal(saved.status, 'draft');
+    assert.equal(saved.freshnessWindowHours, 24);
+    assert.equal(saved.usedFallbackFreshness, false);
+    assert.equal(saved.edition.stories.length, 3);
+    // Secrets never appear in logs
+    const allLogs = [...out, ...err].join('\n');
+    assert.ok(!allLogs.includes(validEnv.GEMINI_API_KEY));
+    assert.ok(!allLogs.includes(validEnv.GITHUB_DRAFT_TOKEN));
+    assert.ok(!allLogs.includes(validEnv.GITHUB_DRAFT_REPO));
+  });
+
+  it('fails fast on missing required secrets or invalid repo slug without calling RSS, Gemini, or GitHub', async () => {
+    let called = false;
+    const errMissing: string[] = [];
+    const codeMissing = await executeMorningDraftCli({
+      env: { GEMINI_API_KEY: '' },
+      collectNewsFn: async () => {
+        called = true;
+        return { articles: [], diagnostics: [], duplicatesRemoved: 0 };
+      },
+      generateEditionFn: async (selected) => {
+        called = true;
+        return makeGeneratedResult(selected);
+      },
+      stderr: (line) => errMissing.push(line),
+    });
+
+    assert.equal(codeMissing, 1);
+    assert.equal(called, false);
+    assert.ok(errMissing.join('\n').includes('GEMINI_API_KEY'));
+    assert.ok(errMissing.join('\n').includes('GITHUB_DRAFT_TOKEN'));
+    assert.ok(errMissing.join('\n').includes('GITHUB_DRAFT_REPO'));
+
+    const errBadRepo: string[] = [];
+    const codeBadRepo = await executeMorningDraftCli({
+      env: { ...validEnv, GITHUB_DRAFT_REPO: 'https://github.com/acme/drafts.git' },
+      collectNewsFn: async () => {
+        called = true;
+        return { articles: [], diagnostics: [], duplicatesRemoved: 0 };
+      },
+      stderr: (line) => errBadRepo.push(line),
+    });
+    assert.equal(codeBadRepo, 1);
+    assert.equal(called, false);
+    assert.ok(errBadRepo.join('\n').includes('owner/repository'));
+  });
+
+  it('skips duplicate drafts cleanly with exit code 0 without regenerating', async () => {
+    const gh = createMockGitHubRepo();
+    let collectCalls = 0;
+    const collectNewsFn = async () => {
+      collectCalls += 1;
+      return {
+        articles: makeFreshArticles(),
+        diagnostics: [{ sourceId: 'npr-tech', publisher: 'NPR', name: 'NPR — Technology', succeeded: true, itemCount: 3 }],
+        duplicatesRemoved: 0,
+      };
+    };
+
+    const first = await executeMorningDraftCli({
+      env: validEnv,
+      draftStore: gh.createStore(),
+      nowMs: FIXED_NOW_MS,
+      collectNewsFn,
+      generateEditionFn: async (selected) => makeGeneratedResult(selected),
+      stdout: () => {},
+      stderr: () => {},
+    });
+    assert.equal(first, 0);
+    assert.equal(collectCalls, 1);
+
+    const outSecond: string[] = [];
+    const second = await executeMorningDraftCli({
+      env: validEnv,
+      draftStore: gh.createStore(),
+      nowMs: FIXED_NOW_MS,
+      collectNewsFn,
+      generateEditionFn: async (selected) => makeGeneratedResult(selected),
+      stdout: (line) => outSecond.push(line),
+      stderr: () => {},
+    });
+    assert.equal(second, 0);
+    assert.equal(collectCalls, 1);
+    assert.ok(outSecond.join('\n').includes('DRAFT_ALREADY_PENDING'));
+    assert.ok(outSecond.join('\n').includes('autoPublished=false'));
+  });
+
+  it('exits non-zero on insufficient fresh articles and records failure without creating a draft', async () => {
+    const gh = createMockGitHubRepo();
+    const err: string[] = [];
+    const exitCode = await executeMorningDraftCli({
+      env: validEnv,
+      draftStore: gh.createStore(),
+      nowMs: FIXED_NOW_MS,
+      collectNewsFn: async () => ({
+        articles: makeStale30hArticles(),
+        diagnostics: [{ sourceId: 'npr-tech', publisher: 'NPR', name: 'NPR — Technology', succeeded: true, itemCount: 3 }],
+        duplicatesRemoved: 0,
+      }),
+      generateEditionFn: async (selected) => makeGeneratedResult(selected),
+      stdout: () => {},
+      stderr: (line) => err.push(line),
+    });
+
+    assert.equal(exitCode, 1);
+    assert.equal(gh.readParsed(`drafts/${FIXED_IST_DATE}.json`), null);
+    assert.ok(err.join('\n').includes('INSUFFICIENT_FRESH_ARTICLES'));
+    const statusFile = gh.readParsed<{ latestStatus: { outcome: string; code: string } }>('state/status.json');
+    assert.equal(statusFile?.latestStatus.outcome, 'failed');
+    assert.equal(statusFile?.latestStatus.code, 'INSUFFICIENT_FRESH_ARTICLES');
+  });
+
+  it('exits non-zero on Gemini generation failures, records status, and scrubs secrets from error logs', async () => {
+    const gh = createMockGitHubRepo();
+    const err: string[] = [];
+    const exitCode = await executeMorningDraftCli({
+      env: validEnv,
+      draftStore: gh.createStore(),
+      nowMs: FIXED_NOW_MS,
+      collectNewsFn: async () => ({
+        articles: makeFreshArticles(),
+        diagnostics: [{ sourceId: 'npr-tech', publisher: 'NPR', name: 'NPR — Technology', succeeded: true, itemCount: 3 }],
+        duplicatesRemoved: 0,
+      }),
+      generateEditionFn: async () => {
+        throw new GenerationError(
+          `Upstream AI call rejected key ${validEnv.GEMINI_API_KEY}`,
+          502,
+          'GENERATION_FAILED'
+        );
+      },
+      stdout: () => {},
+      stderr: (line) => err.push(line),
+    });
+
+    assert.equal(exitCode, 1);
+    assert.equal(gh.readParsed(`drafts/${FIXED_IST_DATE}.json`), null);
+    const errText = err.join('\n');
+    assert.ok(errText.includes('GENERATION_FAILED'));
+    assert.ok(!errText.includes(validEnv.GEMINI_API_KEY));
+    assert.ok(!errText.includes(validEnv.GITHUB_DRAFT_TOKEN));
+    assert.ok(errText.includes('[REDACTED]'));
+    const statusFile = gh.readParsed<{ latestStatus: { outcome: string; code: string } }>('state/status.json');
+    assert.equal(statusFile?.latestStatus.outcome, 'failed');
+    assert.equal(statusFile?.latestStatus.code, 'GENERATION_FAILED');
+  });
+});
+
+describe('Phase 3A: GitHub Actions morning draft workflow (Option C)', () => {
+  it('runs direct generation via npm run draft:morning, keeps 01:30 UTC cron commented out, prevents overlap, and protects secrets', () => {
     const workflowPath = path.resolve(process.cwd(), '.github/workflows/morning-draft.yml');
     const content = fs.readFileSync(workflowPath, 'utf8');
     const lines = content.split(/\r?\n/);
@@ -880,7 +1073,7 @@ describe('Phase 3A: GitHub Actions morning draft workflow', () => {
     assert.ok(content.includes('workflow_dispatch:'));
 
     // Daily cron schedule must remain commented out (not active)
-    assert.ok(content.includes("# schedule:"));
+    assert.ok(content.includes('# schedule:'));
     assert.ok(content.includes("#   - cron: '30 1 * * *'"));
     const activeScheduleLines = lines.filter(
       (line) => !line.trim().startsWith('#') && /^\s*(schedule:|-\s*cron:)/.test(line)
@@ -888,28 +1081,28 @@ describe('Phase 3A: GitHub Actions morning draft workflow', () => {
     assert.deepEqual(activeScheduleLines, []);
 
     // Least privilege & overlap prevention
-    assert.ok(content.includes('permissions: {}'));
+    assert.ok(content.includes('contents: read'));
+    assert.ok(content.includes('persist-credentials: false'));
     assert.ok(content.includes('concurrency:'));
     assert.ok(content.includes('cancel-in-progress: false'));
 
-    // Endpoint & strict unpublished draft payload
-    assert.ok(content.includes('/api/scheduled/morning-draft'));
-    assert.ok(content.includes('{"allowExtendedFreshness":false}'));
-    assert.ok(content.includes('autoPublished'));
+    // Direct execution command (no HTTP webhook curl calls)
+    assert.ok(content.includes('npm run draft:morning'));
+    assert.ok(!content.includes('curl '));
 
-    // Secrets referenced via env:, never directly interpolated inside run:
-    assert.ok(content.includes('DAILY_BRIEF_APP_URL: ${{ secrets.DAILY_BRIEF_APP_URL }}'));
-    assert.ok(content.includes('SCHEDULER_SECRET: ${{ secrets.SCHEDULER_SECRET }}'));
-    const runStart = content.indexOf('run: |');
-    assert.ok(runStart > 0);
-    assert.ok(!content.slice(runStart).includes('${{ secrets.'));
-
-    // No hardcoded deployment URLs or tokens
+    // Required secrets via env:, never interpolated directly in run:
+    assert.ok(content.includes('GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}'));
+    assert.ok(content.includes('GITHUB_DRAFT_TOKEN: ${{ secrets.GITHUB_DRAFT_TOKEN }}'));
+    assert.ok(content.includes('GITHUB_DRAFT_REPO: ${{ secrets.GITHUB_DRAFT_REPO }}'));
+    assert.ok(!content.includes('secrets.DAILY_BRIEF_APP_URL'));
+    assert.ok(!content.includes('secrets.SCHEDULER_SECRET'));
     assert.ok(!content.includes('run.app'));
     assert.ok(!content.includes('github_pat_'));
     assert.ok(!content.includes('ghp_'));
-    assert.ok(!content.includes('GEMINI_API_KEY'));
-    assert.ok(!content.includes('GITHUB_DRAFT_TOKEN'));
+
+    const runStepIdx = content.indexOf('run: npm run draft:morning');
+    assert.ok(runStepIdx > 0);
+    assert.ok(!content.slice(runStepIdx).includes('${{ secrets.'));
   });
 });
 

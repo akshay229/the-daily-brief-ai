@@ -5,14 +5,11 @@ import { pathToFileURL } from 'node:url';
 import { generateEditionFromArticles } from './server/generator.ts';
 import { sanitizeContentHistory } from './server/history.ts';
 import { GitHubDraftStore } from './server/githubDraftStore.ts';
+import { runMorningDraftGeneration } from './server/morningDraftRunner.ts';
 import { runEditionGenerationPipeline } from './server/pipeline.ts';
 import { validateEditionForPublish } from './server/publish.ts';
 import { collectNewsFromSources } from './server/rss.ts';
-import {
-  DraftStorageError,
-  getScheduledIstDateKey,
-  type DraftStore,
-} from './server/scheduler.ts';
+import { DraftStorageError, type DraftStore } from './server/scheduler.ts';
 import {
   applySecurityHeaders,
   authorizeAdminOrTokenRequest,
@@ -251,148 +248,64 @@ export function buildApp(options?: BuildAppOptions) {
         return;
       }
 
-      const nowMs = getNowMs();
-      const nowIso = new Date(nowMs).toISOString();
-      const dateKey = getScheduledIstDateKey(nowMs);
-
-      try {
-        // Fail fast if private GitHub storage is missing or unreachable — never fall back locally
-        const duplicate = await draftStore.getDuplicateSkipReason(dateKey);
-        if (duplicate) {
-          const status = await draftStore.recordSkipped(
-            dateKey,
-            duplicate.code,
-            duplicate.reason,
-            nowIso
-          );
-          res.status(200).json({
-            ok: true,
-            skipped: true,
-            dateKey,
-            state: duplicate.state,
-            code: duplicate.code,
-            reason: duplicate.reason,
-            autoPublished: false,
-            status,
-          });
-          return;
-        }
-
-        if (isGenerating) {
-          res.status(409).json({
-            error: 'An edition is already being generated. Retry shortly.',
-            code: 'GENERATION_IN_PROGRESS',
-          });
-          return;
-        }
-
-        const enabledSources = loadConfiguredSources().filter((s) => s.enabled);
-        if (enabledSources.length === 0) {
-          const status = await draftStore.recordFailure({
-            dateKey,
-            code: 'NO_ENABLED_SOURCES',
-            reason: 'No public RSS feeds are enabled in the server configuration.',
-            nowIso,
-          });
-          res.status(422).json({
-            ok: false,
-            dateKey,
-            code: status.code,
-            error: status.reason,
-            status,
-          });
-          return;
-        }
-
-        const contentHistory =
-          body.contentHistory !== undefined
-            ? sanitizeContentHistory(body.contentHistory)
-            : await draftStore.getContentHistory();
-
-        isGenerating = true;
-        try {
-          const pipelineResult = await runEditionGenerationPipeline({
-            selectedSources: enabledSources,
-            contentHistory,
-            allowExtendedFreshness: false,
-            nowMs,
-            collectNewsFn: collectNews,
-            generateEditionFn: generateEdition,
-          });
-
-          if (!pipelineResult.ok) {
-            const status = await draftStore.recordFailure({
-              dateKey,
-              code: pipelineResult.code,
-              reason: pipelineResult.error,
-              eligibleCount: pipelineResult.eligibleCount,
-              nowIso,
-            });
-            res.status(pipelineResult.statusCode).json({
-              ok: false,
-              dateKey,
-              code: pipelineResult.code,
-              error: pipelineResult.error,
-              freshnessWindowHours: 24,
-              eligibleCount: pipelineResult.eligibleCount,
-              autoPublished: false,
-              status,
-            });
-            return;
-          }
-
-          let draft;
-          try {
-            draft = await draftStore.saveGeneratedDraft(dateKey, pipelineResult, nowIso);
-          } catch (saveErr) {
-            // Concurrent create-only conflict (GitHub HTTP 422 -> DRAFT_ALREADY_EXISTS)
-            if (saveErr instanceof DraftStorageError && saveErr.code === 'DRAFT_ALREADY_EXISTS') {
-              const reason = `A draft or edition record for ${dateKey} (IST) already exists in private GitHub storage; duplicate write blocked.`;
-              res.status(200).json({
-                ok: true,
-                skipped: true,
-                dateKey,
-                code: 'DRAFT_ALREADY_EXISTS',
-                reason,
-                autoPublished: false,
-              });
-              return;
-            }
-            throw saveErr;
-          }
-
-          res.status(201).json({
-            ok: true,
-            skipped: false,
-            dateKey,
-            timezone: 'Asia/Kolkata',
-            status: 'draft',
-            autoPublished: false,
-            createdAt: draft.createdAt,
-            generatedAt: draft.generatedAt,
-            scheduledForUtc: draft.scheduledForUtc,
-            scheduledForIst: draft.scheduledForIst,
-            freshnessWindowHours: 24,
-            storyCount: draft.edition.stories.length,
-          });
-        } finally {
+      const result = await runMorningDraftGeneration({
+        draftStore,
+        nowMs: getNowMs(),
+        contentHistoryOverride: body.contentHistory,
+        collectNewsFn: collectNews,
+        generateEditionFn: generateEdition,
+        acquireLock: () => {
+          if (isGenerating) return false;
+          isGenerating = true;
+          return true;
+        },
+        releaseLock: () => {
           isGenerating = false;
-        }
-      } catch (err) {
-        if (err instanceof DraftStorageError) {
-          res.status(err.statusCode).json({
-            ok: false,
-            error: err.message,
-            code: err.code,
-          });
-          return;
-        }
-        res.status(502).json({
-          ok: false,
-          error: 'Could not access private GitHub draft storage.',
-          code: 'GITHUB_STORAGE_UNAVAILABLE',
+        },
+      });
+
+      if (result.ok && !result.skipped) {
+        res.status(201).json({
+          ok: true,
+          skipped: false,
+          dateKey: result.dateKey,
+          timezone: result.timezone,
+          status: result.status,
+          autoPublished: result.autoPublished,
+          createdAt: result.createdAt,
+          generatedAt: result.generatedAt,
+          scheduledForUtc: result.scheduledForUtc,
+          scheduledForIst: result.scheduledForIst,
+          freshnessWindowHours: result.freshnessWindowHours,
+          storyCount: result.storyCount,
         });
+        return;
       }
+
+      if (result.ok && result.skipped) {
+        res.status(200).json({
+          ok: true,
+          skipped: true,
+          dateKey: result.dateKey,
+          ...(result.state ? { state: result.state } : {}),
+          code: result.code,
+          reason: result.reason,
+          autoPublished: false,
+          ...(result.runStatus ? { status: result.runStatus } : {}),
+        });
+        return;
+      }
+
+      res.status(result.statusCode).json({
+        ok: false,
+        dateKey: result.dateKey,
+        code: result.code,
+        error: result.error,
+        ...(result.statusCode === 422 ? { freshnessWindowHours: result.freshnessWindowHours } : {}),
+        ...(typeof result.eligibleCount === 'number' ? { eligibleCount: result.eligibleCount } : {}),
+        ...(result.runStatus ? { status: result.runStatus } : {}),
+        ...(result.statusCode === 422 ? { autoPublished: false } : {}),
+      });
     }
   );
 

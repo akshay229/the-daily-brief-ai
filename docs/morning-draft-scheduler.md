@@ -1,6 +1,14 @@
-# Phase 3A: Morning Draft Scheduler Setup (GitHub Actions)
+# Phase 3A: Morning Draft Scheduler Setup (GitHub Actions — Option C)
 
-This workflow (`.github/workflows/morning-draft.yml`) triggers `POST /api/scheduled/morning-draft` to generate **one unpublished morning draft** per IST (`Asia/Kolkata`) edition date using the strict 24-hour news freshness window. It **never** automatically publishes an edition.
+This workflow (`.github/workflows/morning-draft.yml`) runs **directly inside GitHub Actions** using `npm run draft:morning` (`server/runMorningDraft.ts`). It reuses the exact same server-side modules as the Express application:
+
+- `server/morningDraftRunner.ts` (shared orchestration used by both CLI and `POST /api/scheduled/morning-draft`)
+- `server/sources.ts` & `server/rss.ts` (configured public RSS collection)
+- `server/editorial.ts`, `server/topic.ts`, `server/events.ts`, `server/history.ts` (strict 24-hour freshness, AI/tech relevance, editorial quality scoring, event clustering, cross-edition deduplication)
+- `server/generator.ts` (Gemini synthesis enforcing minimum 3 distinct stories)
+- `server/githubDraftStore.ts` (create-only `drafts/YYYY-MM-DD.json` persistence in your private draft repository, keyed by IST date)
+
+It generates **at most one unpublished morning draft per IST (`Asia/Kolkata`) edition date** and **never** automatically publishes an edition.
 
 > **Current status:** Daily cron scheduling (`30 1 * * *`, 01:30 UTC / 07:00 AM IST) is **commented out** and **disabled**. Only manual `workflow_dispatch` is active for initial verification.
 
@@ -11,51 +19,57 @@ This workflow (`.github/workflows/morning-draft.yml`) triggers `POST /api/schedu
 In the GitHub repository hosting `.github/workflows/morning-draft.yml`, open:
 **Settings → Secrets and variables → Actions → New repository secret**
 
-Add these two repository secrets:
+Add these **three required repository secrets**:
 
-| Secret Name | Value | Notes |
+| Secret Name | Purpose | Notes |
 | --- | --- | --- |
-| `DAILY_BRIEF_APP_URL` | Base `https://` URL of your deployed application (for example, your published/shared app URL) | Do **not** include a trailing slash, query string, or credentials. |
-| `SCHEDULER_SECRET` | Exact same value as `SCHEDULER_SECRET` in Google AI Studio Secrets | Used as `Authorization: Bearer <secret>`. Never commit or paste into workflow YAML. |
+| `GEMINI_API_KEY` | Server-side Gemini API key used by `server/generator.ts` | Same key configured in Google AI Studio. |
+| `GITHUB_DRAFT_TOKEN` | Fine-grained personal access token for the dedicated private draft repository | Minimum scope: **Contents (Read & write)** on that single private repository only. Rotate before expiration. |
+| `GITHUB_DRAFT_REPO` | Target private draft repository in `owner/repository` format | Do **not** include `https://`, `.git`, or trailing slashes. |
 
-*(The server already uses `GITHUB_DRAFT_TOKEN`, `GITHUB_DRAFT_REPO`, `ADMIN_API_KEY`, `GEMINI_API_KEY`, and `SCHEDULER_SECRET` from Google AI Studio Secrets. Do **not** add `GITHUB_DRAFT_TOKEN` or `GEMINI_API_KEY` to GitHub Actions secrets for this workflow.)*
+### Optional Repository Variable
+
+Under **Settings → Secrets and variables → Actions → Variables**:
+
+| Variable Name | Purpose | Default |
+| --- | --- | --- |
+| `GEMINI_MODEL` | Override Gemini model ID | Falls back to the server's `DEFAULT_GEMINI_MODEL` when unset. |
+
+### Secrets **Not** Required by This Workflow
+
+- `DAILY_BRIEF_APP_URL` — **not needed** (no hosted HTTP endpoint is called).
+- `SCHEDULER_SECRET` — **not needed** (only used if you later trigger the optional `POST /api/scheduled/morning-draft` Express endpoint externally).
+- `ADMIN_API_KEY` — **not needed** by GitHub Actions.
 
 ---
 
 ## Safety Guarantees
 
-- **Unpublished drafts only:** Request payload sends `{"allowExtendedFreshness":false}`. The workflow fails if a `2xx` response does not explicitly return `autoPublished: false` (and `status: "draft"` on `201`).
+- **No automatic publishing:** Every created record uses `status: "draft"` and `autoPublished: false`. Only a verified administrator can review and publish manually to Firestore.
+- **Strict 24-hour freshness & 3-story minimum:** The 48-hour fallback window is permanently disabled for scheduled runs. Insufficient fresh/quality stories exit with code `1` and record the failure in `state/status.json`.
+- **Create-only duplicate protection:** Drafts are written to `drafts/YYYY-MM-DD.json` (IST) without a `sha`. Repeat or concurrent runs skip cleanly with exit code `0` without overwriting existing drafts, discard locks, or published editions.
 - **No overlapping runs:** `concurrency` group `daily-brief-morning-draft` uses `cancel-in-progress: false`.
-- **No credential exposure:** Secrets are passed only through step `env:`, sent via a temporary `0600` header file deleted immediately after the request, and scrubbed from all log summaries. No curl verbose flags or raw response dumps are used.
-- **Least privilege:** Workflow runs with `permissions: {}` and does not check out code.
-- **Duplicate protection:** Repeat runs on the same IST date receive HTTP `200` with `skipped: true` and `autoPublished: false`.
+- **Least privilege & secret scrubbing:** Uses `permissions: { contents: read }`, `persist-credentials: false`, passes secrets exclusively via step `env:`, and scrubs secret values from all stdout/stderr output.
+- **No local fallback:** If private GitHub storage is missing or unreachable, the run fails explicitly with exit code `1`.
 
 ---
 
 ## Step-by-Step Setup & Verification
 
-1. **Sync/push this workflow** to the default branch (`main`) of your GitHub repository.
-2. **Add `DAILY_BRIEF_APP_URL` and `SCHEDULER_SECRET`** under **Settings → Secrets and variables → Actions**.
-3. **Run a manual test** (only when you are ready to generate one draft):
+1. **Sync/push the repository** (including `.github/workflows/morning-draft.yml`, `server/morningDraftRunner.ts`, `server/runMorningDraft.ts`, and `package.json`) to the default branch (`main`).
+2. **Add the 3 required secrets** (`GEMINI_API_KEY`, `GITHUB_DRAFT_TOKEN`, `GITHUB_DRAFT_REPO`) under **Settings → Secrets and variables → Actions**.
+3. **Run a manual test** when you are ready to generate one draft:
    - Open the **Actions** tab → **Morning Draft Generator** → **Run workflow**.
-   - Expect either:
-     - `HTTP 201`: unpublished draft created at `drafts/YYYY-MM-DD.json` (IST), `autoPublished=false`.
-     - `HTTP 200`: run skipped safely (draft/edition already exists for that IST date), `autoPublished=false`.
-4. **Verify in the app:** Sign in as the administrator and confirm the **Pending Morning Draft** banner appears (visitors must not see it). Review, publish, or discard manually.
-5. **Enable the daily schedule** *(later, after step 3–4 succeed)*:
+   - **Exit code `0` (created):** `Morning draft created (unpublished): dateKey=YYYY-MM-DD, ..., autoPublished=false`
+   - **Exit code `0` (skipped duplicate):** `Morning draft run skipped safely (no duplicate created): ... autoPublished=false`
+   - **Exit code `1` (failed):** check the sanitized error code (`MISSING_ENV`, `GITHUB_REPO_INVALID`, `INSUFFICIENT_FRESH_ARTICLES`, `INSUFFICIENT_TECH_ARTICLES`, `INSUFFICIENT_QUALITY_ARTICLES`, `INSUFFICIENT_UNIQUE_EVENTS`, `GITHUB_AUTH_FAILED`, `GITHUB_RATE_LIMITED`, etc.).
+4. **Verify in the app:** Sign in as the administrator and confirm the **Pending Morning Draft** banner appears (visitors never see it). Review, publish, or discard manually.
+5. **Enable the daily schedule** *(only after steps 3–4 succeed)*:
    - Edit `.github/workflows/morning-draft.yml` and uncomment the `schedule:` and `- cron: '30 1 * * *'` lines.
-   - Commit to the default branch. GitHub Actions cron triggers at **01:30 UTC (07:00 AM IST)** daily, though minor GitHub scheduler drift (a few minutes) is normal.
+   - Commit to the default branch. GitHub Actions cron triggers at **01:30 UTC (07:00 AM IST)** daily (minor scheduling drift of a few minutes is normal on GitHub-hosted runners).
 
 ---
 
-## Common HTTP Responses
+## Local Compatibility
 
-| HTTP Status | Meaning |
-| --- | --- |
-| `201` | New unpublished morning draft created (`status=draft`, `autoPublished=false`). |
-| `200` | Safely skipped because today's IST date already has a draft, discard lock, or published edition. |
-| `401` | `SCHEDULER_SECRET` in GitHub Actions does not match the server secret. |
-| `409` | Another generation run is already in progress, or a concurrent write conflict occurred. |
-| `422` | Strict 24-hour freshness / editorial quality checks did not find 3 eligible stories. |
-| `429` | Rate limit reached on the app server or GitHub API. |
-| `502` / `503` | Server missing required secrets or private GitHub draft storage temporarily unreachable. |
+The existing Express endpoints (`POST /api/scheduled/morning-draft`, `GET /api/scheduled/status`, `GET /api/scheduled/draft`, `POST /api/scheduled/draft/discard`, `POST /api/scheduled/draft/mark-published`, `POST /api/scheduled/history`) and administrator UI remain intact and share `runMorningDraftGeneration` with the CLI script.
