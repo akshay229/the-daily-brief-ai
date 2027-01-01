@@ -9,6 +9,7 @@ import {
   summarizePendingDraft,
   validateEditionDateKey,
   type DraftStore,
+  type DraftTrigger,
   type DuplicateSkipResult,
   type MorningDraftRunStatus,
   type ScheduledStatusSnapshot,
@@ -676,10 +677,12 @@ export class GitHubDraftStore implements DraftStore {
   async saveGeneratedDraft(
     dateKey: string,
     payload: PipelineSuccessPayload,
-    nowIso = new Date().toISOString()
+    nowIso = new Date().toISOString(),
+    trigger: DraftTrigger = 'scheduled'
   ): Promise<StoredMorningDraft> {
     const validKey = validateEditionDateKey(dateKey);
     const filePath = getDraftFilePath(validKey);
+    const isScheduled = trigger === 'scheduled';
 
     const draft: StoredMorningDraft = {
       version: 1,
@@ -687,9 +690,9 @@ export class GitHubDraftStore implements DraftStore {
       dateKey: validKey,
       timezone: 'Asia/Kolkata',
       status: 'draft',
-      trigger: 'scheduled',
-      scheduledForUtc: formatScheduledForUtcIso(validKey),
-      scheduledForIst: formatScheduledForIstLabel(validKey),
+      trigger,
+      scheduledForUtc: isScheduled ? formatScheduledForUtcIso(validKey) : null,
+      scheduledForIst: isScheduled ? formatScheduledForIstLabel(validKey) : null,
       createdAt: nowIso,
       generatedAt: payload.generatedAt,
       updatedAt: nowIso,
@@ -708,8 +711,10 @@ export class GitHubDraftStore implements DraftStore {
       edition: payload.edition,
     };
 
+    const runLabel = isScheduled ? 'scheduled morning' : `manual (${trigger})`;
+
     // Atomic create-only write (no sha): GitHub returns 422 if drafts/YYYY-MM-DD.json already exists
-    await this.writeJsonFile(filePath, draft, `Create morning draft for ${validKey} (IST)`, {
+    await this.writeJsonFile(filePath, draft, `Create ${runLabel} draft for ${validKey} (IST)`, {
       createOnly: true,
     });
 
@@ -722,7 +727,7 @@ export class GitHubDraftStore implements DraftStore {
         dateKey: validKey,
         timestamp: nowIso,
         code: 'DRAFT_READY',
-        reason: `Created unpublished morning draft for ${validKey} (IST, strict 24-hour window). Awaiting administrator review.`,
+        reason: `Created unpublished ${runLabel} draft for ${validKey} (IST, strict 24-hour window). Awaiting administrator review.`,
         eligibleCount: payload.collectedCount,
         attemptCount: priorForDate + 1,
         freshnessWindowHours: 24,

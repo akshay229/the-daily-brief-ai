@@ -8,12 +8,13 @@ import {
   validateMorningDraftEnv,
 } from './morningDraftRunner.ts';
 import type { collectNewsFromSources } from './rss.ts';
-import type { DraftStore } from './scheduler.ts';
+import { resolveDraftTriggerFromEnv, type DraftStore, type DraftTrigger } from './scheduler.ts';
 import type { loadConfiguredSources } from './sources.ts';
 
 export interface MorningDraftCliOptions {
   env?: Record<string, string | undefined>;
   draftStore?: DraftStore;
+  trigger?: DraftTrigger;
   nowMs?: number;
   collectNewsFn?: typeof collectNewsFromSources;
   generateEditionFn?: typeof generateEditionFromArticles;
@@ -74,9 +75,12 @@ export async function executeMorningDraftCli(
       repo: env.GITHUB_DRAFT_REPO,
     });
 
+  const trigger = options?.trigger ?? resolveDraftTriggerFromEnv(env);
+
   try {
     const result = await runMorningDraftGeneration({
       draftStore,
+      trigger,
       nowMs: options?.nowMs,
       collectNewsFn: options?.collectNewsFn,
       generateEditionFn: options?.generateEditionFn,
@@ -91,7 +95,7 @@ export async function executeMorningDraftCli(
         return 1;
       }
       safeOut(
-        `Morning draft created (unpublished): dateKey=${result.dateKey}, timezone=${result.timezone}, freshnessWindowHours=${result.freshnessWindowHours}, storyCount=${result.storyCount}, autoPublished=false`
+        `Morning draft created (unpublished): dateKey=${result.dateKey}, timezone=${result.timezone}, trigger=${result.trigger}, freshnessWindowHours=${result.freshnessWindowHours}, storyCount=${result.storyCount}, autoPublished=false`
       );
       return 0;
     }

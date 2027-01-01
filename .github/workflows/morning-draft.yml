@@ -59,5 +59,7 @@ jobs:
           GITHUB_DRAFT_REPO: ${{ secrets.DRAFT_REPO_NAME }}
           # Optional repository variable (defaults to server's DEFAULT_GEMINI_MODEL when unset).
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          # Built-in GitHub Actions context distinguishing schedule vs workflow_dispatch (not a secret).
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         shell: bash
         run: bun run draft:morning

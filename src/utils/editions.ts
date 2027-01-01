@@ -1,5 +1,8 @@
 import type { Edition, GenerationApiResponse, NewsStory, QuizQuestion } from '../types/edition';
-import { toCanonicalUtcDateKey } from './sharedEditionSchema';
+
+export const IST_TIME_ZONE = 'Asia/Kolkata';
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const ISO_DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export type ArchiveFilterMode = 'all' | 'unread' | 'read';
 
@@ -135,8 +138,53 @@ export function formatShortDate(isoString: string | null | undefined): string {
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Formats an original publisher timestamp explicitly in UTC with date and time
- * so readers and administrators never misread cross-timezone publication dates.
+ * Returns the canonical IST (Asia/Kolkata, UTC+05:30) calendar date key (YYYY-MM-DD).
+ * Preserves an existing valid YYYY-MM-DD date key verbatim so IST draft dates never shift.
+ */
+export function toCanonicalIstDateKey(dateInput: Date | string = new Date()): string {
+  if (typeof dateInput === 'string') {
+    const trimmed = dateInput.trim();
+    if (ISO_DATE_KEY_RE.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  const parsed = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
+  const safeDate = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+  const istShifted = new Date(safeDate.getTime() + IST_OFFSET_MS);
+  const y = istShifted.getUTCFullYear();
+  const m = String(istShifted.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(istShifted.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function isValidCalendarDateKey(dateKey: string): boolean {
+  if (!ISO_DATE_KEY_RE.test(dateKey)) return false;
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function formatDateKeyLabelsIst(dateKey: string): { dateLabel: string; dayOfWeek: string } {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  // 06:30 UTC corresponds exactly to 12:00 IST on the same calendar date
+  const anchor = new Date(Date.UTC(y, m - 1, d, 6, 30, 0));
+  return {
+    dateLabel: anchor.toLocaleDateString('en-US', {
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+      timeZone: IST_TIME_ZONE,
+    }),
+    dayOfWeek: anchor.toLocaleDateString('en-US', {
+      weekday: 'long',
+      timeZone: IST_TIME_ZONE,
+    }),
+  };
+}
+
+/**
+ * Formats an original publisher timestamp explicitly in UTC with date and time.
+ * Kept for backward compatibility and server/audit tooling.
  */
 export function formatPublicationTimestampUtc(isoString: string | null | undefined): string {
   if (!isoString) return 'Timestamp unavailable';
@@ -151,6 +199,26 @@ export function formatPublicationTimestampUtc(isoString: string | null | undefin
   const hh = String(parsed.getUTCHours()).padStart(2, '0');
   const mm = String(parsed.getUTCMinutes()).padStart(2, '0');
   return `${datePart}, ${hh}:${mm} UTC`;
+}
+
+/**
+ * Formats an original UTC ISO timestamp explicitly in IST (Asia/Kolkata) with
+ * date and 24-hour time while keeping stored UTC ISO timestamps unchanged.
+ */
+export function formatPublicationTimestampIst(isoString: string | null | undefined): string {
+  if (!isoString) return 'Timestamp unavailable';
+  const parsed = new Date(isoString);
+  if (Number.isNaN(parsed.getTime())) return 'Timestamp unavailable';
+  const datePart = parsed.toLocaleDateString('en-US', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    timeZone: IST_TIME_ZONE,
+  });
+  const istShifted = new Date(parsed.getTime() + IST_OFFSET_MS);
+  const hh = String(istShifted.getUTCHours()).padStart(2, '0');
+  const mm = String(istShifted.getUTCMinutes()).padStart(2, '0');
+  return `${datePart}, ${hh}:${mm} IST`;
 }
 
 /**
@@ -228,12 +296,16 @@ export function mapGeneratedResponseToEdition(
   const id = `gen-${validDate.getTime()}`;
   const issueNumber = `LIVE-${String(sequenceNumber).padStart(3, '0')}`;
 
-  const dateLabel = validDate.toLocaleDateString(undefined, {
+  const dateLabel = validDate.toLocaleDateString('en-US', {
     year: 'numeric',
     month: 'long',
     day: 'numeric',
+    timeZone: IST_TIME_ZONE,
   });
-  const dayOfWeek = validDate.toLocaleDateString(undefined, { weekday: 'long' });
+  const dayOfWeek = validDate.toLocaleDateString('en-US', {
+    weekday: 'long',
+    timeZone: IST_TIME_ZONE,
+  });
 
   const stories: NewsStory[] = payload.edition.stories.map((story, idx) => ({
     id: `${id}-story-${idx + 1}`,
@@ -300,30 +372,28 @@ export function mapGeneratedResponseToEdition(
 
 /**
  * Converts a verified server generation payload into an unpublished draft
- * keyed by the canonical UTC publication date (YYYY-MM-DD) for admin review.
+ * keyed by the canonical IST (Asia/Kolkata) edition date (YYYY-MM-DD) for admin review.
+ * Preserves `preferredDateKey` verbatim when mapping stored morning drafts so IST
+ * edition dates never shift across UTC midnight boundaries.
  * Assigns a clean sequential issue number (e.g. "001", "002") and targets
  * an 8–10 minute total reading duration for newly generated editions.
  */
 export function mapGeneratedResponseToDraftEdition(
   payload: GenerationApiResponse,
-  nextSequenceNumber = 1
+  nextSequenceNumber = 1,
+  preferredDateKey?: string
 ): Edition {
   const generatedDate = new Date(payload.generatedAt);
   const validDate = Number.isNaN(generatedDate.getTime()) ? new Date() : generatedDate;
-  const dateKey = toCanonicalUtcDateKey(validDate);
+  const trimmedPreferred = preferredDateKey?.trim() ?? '';
+  const dateKey =
+    trimmedPreferred && isValidCalendarDateKey(trimmedPreferred)
+      ? trimmedPreferred
+      : toCanonicalIstDateKey(validDate);
   const safeSeq = Math.max(1, Math.floor(nextSequenceNumber));
   const issueNumber = String(safeSeq).padStart(3, '0');
 
-  const dateLabel = validDate.toLocaleDateString('en-US', {
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-    timeZone: 'UTC',
-  });
-  const dayOfWeek = validDate.toLocaleDateString('en-US', {
-    weekday: 'long',
-    timeZone: 'UTC',
-  });
+  const { dateLabel, dayOfWeek } = formatDateKeyLabelsIst(dateKey);
 
   const stories: NewsStory[] = payload.edition.stories.map((story, idx) => ({
     id: `${dateKey}-story-${idx + 1}`,

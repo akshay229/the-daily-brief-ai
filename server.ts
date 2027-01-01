@@ -236,6 +236,7 @@ export function buildApp(options?: BuildAppOptions) {
       const body = (req.body ?? {}) as {
         allowExtendedFreshness?: unknown;
         contentHistory?: unknown;
+        trigger?: unknown;
       };
 
       // Scheduled morning drafts must NEVER relax into the 48-hour fallback window
@@ -248,8 +249,23 @@ export function buildApp(options?: BuildAppOptions) {
         return;
       }
 
+      if (
+        body.trigger !== undefined &&
+        body.trigger !== 'scheduled' &&
+        body.trigger !== 'manual_api'
+      ) {
+        res.status(400).json({
+          error: 'trigger must be either "scheduled" or "manual_api" when provided.',
+          code: 'INVALID_TRIGGER',
+        });
+        return;
+      }
+
+      const trigger = body.trigger === 'manual_api' ? 'manual_api' : 'scheduled';
+
       const result = await runMorningDraftGeneration({
         draftStore,
+        trigger,
         nowMs: getNowMs(),
         contentHistoryOverride: body.contentHistory,
         collectNewsFn: collectNews,
@@ -271,6 +287,7 @@ export function buildApp(options?: BuildAppOptions) {
           dateKey: result.dateKey,
           timezone: result.timezone,
           status: result.status,
+          trigger: result.trigger,
           autoPublished: result.autoPublished,
           createdAt: result.createdAt,
           generatedAt: result.generatedAt,

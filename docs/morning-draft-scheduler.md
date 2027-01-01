@@ -51,6 +51,7 @@ Under **Settings → Secrets and variables → Actions → Variables**:
 - **Strict 24-hour freshness & 3-story minimum:** The 48-hour fallback window is permanently disabled for scheduled runs. Insufficient fresh/quality stories exit with code `1` and record the failure in `state/status.json`.
 - **Create-only duplicate protection:** Drafts are written to `drafts/YYYY-MM-DD.json` (IST) without a `sha`. Repeat or concurrent runs skip cleanly with exit code `0` without overwriting existing drafts, discard locks, or published editions.
 - **No overlapping runs:** `concurrency` group `daily-brief-morning-draft` uses `cancel-in-progress: false`.
+- **Accurate trigger metadata:** The workflow forwards GitHub Actions' built-in non-secret `GITHUB_EVENT_NAME` so manual runs record `trigger: "manual_dispatch"` (with `scheduledForUtc`/`scheduledForIst` set to `null`) while cron runs record `trigger: "scheduled"`. Local CLI runs record `"manual_cli"`, and older drafts without a `trigger` field remain supported.
 - **Least privilege & secret scrubbing:** Uses `permissions: { contents: read }`, `persist-credentials: false`, passes secrets exclusively via step `env:`, and scrubs secret values from all stdout/stderr output.
 - **No local fallback:** If private GitHub storage is missing or unreachable, the run fails explicitly with exit code `1`.
 

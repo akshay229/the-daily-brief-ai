@@ -1,7 +1,7 @@
 import { Bookmark, ExternalLink } from 'lucide-react';
 import type { EditionType, NewsStory, SavedStoryRef } from '../types/edition';
 import {
-  formatPublicationTimestampUtc,
+  formatPublicationTimestampIst,
   isSafeExternalHttpUrl,
   isStoryOlderThan24h,
 } from '../utils/editions';
@@ -108,7 +108,7 @@ export function BriefingSection({
               {lead.source.publication}
             </span>
             <span aria-hidden="true">·</span>
-            <span>Published {formatPublicationTimestampUtc(lead.source.publishedAt)}</span>
+            <span>Published {formatPublicationTimestampIst(lead.source.publishedAt)}</span>
             {isStoryOlderThan24h(lead.source.publishedAt, editionGeneratedAt) && (
               <>
                 <span aria-hidden="true">·</span>
@@ -142,7 +142,7 @@ export function BriefingSection({
                 </p>
                 <p className="mt-1 text-xs text-[#6E6C65] dark:text-[#9A9890]">
                   Reported by {lead.source.publication} ·{' '}
-                  {formatPublicationTimestampUtc(lead.source.publishedAt)}
+                  {formatPublicationTimestampIst(lead.source.publishedAt)}
                 </p>
                 <p className="mt-3.5 text-base sm:text-[17px] leading-[1.74] text-[#22211E] dark:text-[#DDDAD3]">
                   {lead.summary}
@@ -307,7 +307,7 @@ export function BriefingSection({
                     {story.source.publication}
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span>Published {formatPublicationTimestampUtc(story.source.publishedAt)}</span>
+                  <span>Published {formatPublicationTimestampIst(story.source.publishedAt)}</span>
                   {isStoryOlderThan24h(story.source.publishedAt, editionGeneratedAt) && (
                     <>
                       <span aria-hidden="true">·</span>

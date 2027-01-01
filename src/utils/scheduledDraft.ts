@@ -2,6 +2,23 @@ import type { User } from 'firebase/auth';
 import type { ContentHistoryPayload, Edition, GenerationApiResponse } from '../types/edition';
 import { mapGeneratedResponseToDraftEdition } from './editions';
 
+export type DraftTrigger = 'scheduled' | 'manual_dispatch' | 'manual_cli' | 'manual_api';
+
+export function formatDraftTriggerLabel(trigger?: DraftTrigger): string {
+  switch (trigger) {
+    case 'scheduled':
+      return 'Scheduled (07:00 IST)';
+    case 'manual_dispatch':
+      return 'Manual Workflow Dispatch';
+    case 'manual_cli':
+      return 'Manual CLI';
+    case 'manual_api':
+      return 'Manual API';
+    default:
+      return 'Stored Draft';
+  }
+}
+
 export interface ScheduledStatusSnapshot {
   schedule: {
     cronUtc: string;
@@ -22,10 +39,11 @@ export interface ScheduledStatusSnapshot {
   pendingDraftSummary: {
     dateKey: string;
     timezone: 'Asia/Kolkata';
+    trigger?: DraftTrigger;
     generatedAt: string;
     createdAt: string;
-    scheduledForUtc: string;
-    scheduledForIst: string;
+    scheduledForUtc: string | null;
+    scheduledForIst: string | null;
     freshnessWindowHours: 24;
     storyCount: number;
     leadHeadline: string;
@@ -69,10 +87,10 @@ export interface StoredMorningDraftPayload extends GenerationApiResponse {
   dateKey: string;
   timezone: 'Asia/Kolkata';
   status: 'draft' | 'published' | 'discarded';
-  trigger: 'scheduled';
+  trigger?: DraftTrigger;
   createdAt: string;
-  scheduledForUtc: string;
-  scheduledForIst: string;
+  scheduledForUtc: string | null;
+  scheduledForIst: string | null;
 }
 
 async function getAdminAuthHeaders(user: User): Promise<Record<string, string>> {
@@ -172,6 +190,7 @@ export function mapStoredMorningDraftToDraftEdition(
       freshnessWindowHours: 24,
       usedFallbackFreshness: false,
     },
-    nextSequenceNumber
+    nextSequenceNumber,
+    stored.dateKey
   );
 }

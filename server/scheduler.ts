@@ -29,6 +29,36 @@ export const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 
 export type ScheduledDraftStatus = 'draft' | 'published' | 'discarded';
 export type ScheduledLockState = 'pending' | 'published' | 'discarded' | 'failed';
+export type DraftTrigger = 'scheduled' | 'manual_dispatch' | 'manual_cli' | 'manual_api';
+
+const VALID_DRAFT_TRIGGERS = new Set<DraftTrigger>([
+  'scheduled',
+  'manual_dispatch',
+  'manual_cli',
+  'manual_api',
+]);
+
+export function isDraftTrigger(value: unknown): value is DraftTrigger {
+  return typeof value === 'string' && VALID_DRAFT_TRIGGERS.has(value as DraftTrigger);
+}
+
+/**
+ * Infers the accurate draft generation trigger from GitHub Actions' built-in
+ * non-secret `GITHUB_EVENT_NAME` context variable or an explicit `DRAFT_TRIGGER`.
+ * Defaults to `'manual_cli'` for direct local runs.
+ */
+export function resolveDraftTriggerFromEnv(
+  env: Record<string, string | undefined> = process.env
+): DraftTrigger {
+  const explicit = env.DRAFT_TRIGGER?.trim();
+  if (explicit && isDraftTrigger(explicit)) {
+    return explicit;
+  }
+  const eventName = env.GITHUB_EVENT_NAME?.trim().toLowerCase();
+  if (eventName === 'schedule') return 'scheduled';
+  if (eventName === 'workflow_dispatch') return 'manual_dispatch';
+  return 'manual_cli';
+}
 
 export interface MorningDraftRunStatus {
   outcome: 'succeeded' | 'skipped' | 'failed';
@@ -48,9 +78,9 @@ export interface StoredMorningDraft {
   dateKey: string; // IST edition date (YYYY-MM-DD), e.g., 2026-12-31
   timezone: 'Asia/Kolkata';
   status: ScheduledDraftStatus;
-  trigger: 'scheduled';
-  scheduledForUtc: string;
-  scheduledForIst: string;
+  trigger?: DraftTrigger;
+  scheduledForUtc: string | null;
+  scheduledForIst: string | null;
   createdAt: string;
   generatedAt: string;
   updatedAt: string;
@@ -72,10 +102,11 @@ export interface StoredMorningDraft {
 export interface PendingDraftSummary {
   dateKey: string;
   timezone: 'Asia/Kolkata';
+  trigger?: DraftTrigger;
   generatedAt: string;
   createdAt: string;
-  scheduledForUtc: string;
-  scheduledForIst: string;
+  scheduledForUtc: string | null;
+  scheduledForIst: string | null;
   freshnessWindowHours: 24;
   storyCount: number;
   leadHeadline: string;
@@ -146,7 +177,8 @@ export interface DraftStore {
   saveGeneratedDraft(
     dateKey: string,
     payload: PipelineSuccessPayload,
-    nowIso?: string
+    nowIso?: string,
+    trigger?: DraftTrigger
   ): Promise<StoredMorningDraft>;
   discardPendingDraft(dateKey?: string, nowIso?: string): Promise<{ discarded: boolean; dateKey: string }>;
   markDraftPublished(
@@ -197,10 +229,11 @@ export function summarizePendingDraft(
   return {
     dateKey: draft.dateKey,
     timezone: 'Asia/Kolkata',
+    ...(draft.trigger ? { trigger: draft.trigger } : {}),
     generatedAt: draft.generatedAt,
     createdAt: draft.createdAt,
-    scheduledForUtc: draft.scheduledForUtc,
-    scheduledForIst: draft.scheduledForIst,
+    scheduledForUtc: draft.scheduledForUtc ?? null,
+    scheduledForIst: draft.scheduledForIst ?? null,
     freshnessWindowHours: 24,
     storyCount: draft.edition.stories.length,
     leadHeadline: draft.edition.stories[0]?.headline ?? '',

@@ -102,21 +102,21 @@ const AI_TECH_TEST_ARTICLES: CollectedArticle[] = [
     category: 'Software & Infrastructure',
     headline: 'City leaders deploy AI signaling software across cross-border rail network',
     description:
-      'Transport ministers approved shared AI scheduling upgrades and cybersecurity audits across three major rail corridors to cut delays.',
+      'Transport ministers approved shared AI scheduling upgrades and cybersecurity audits across three major national rail corridors to cut delays for millions of public transit users.',
   },
   {
     ...SAMPLE_ARTICLES[1],
     category: 'Technology & Society',
     headline: 'Public libraries expand rural AI literacy and broadband cloud computing access',
     description:
-      'Dozens of county systems deployed encrypted loaner hotspots and software learning kits to expand digital infrastructure for students.',
+      'Dozens of county systems deployed encrypted loaner hotspots and AI software learning kits to strengthen public education and digital infrastructure for users.',
   },
   {
     ...SAMPLE_ARTICLES[2],
     category: 'Robotics & Research',
     headline: 'NASA releases open-source machine learning dataset for autonomous lunar robots',
     description:
-      'Peer-reviewed readings help robotics engineers train autonomous navigation sensors and hardware seals for future planetary surface probes.',
+      'Peer-reviewed readings help global robotics engineers and researchers train autonomous navigation sensors, safety systems, and hardware seals for future planetary surface probes.',
   },
 ];
 
@@ -1041,7 +1041,7 @@ describe('Event-level deduplication', () => {
       sourceName: 'The Guardian — Technology',
       category: 'Technology',
       headline: 'Singapore charges Megaspeed in case linked to Nvidia AI chip smuggling',
-      description: 'Prosecutors filed criminal charges over illegal transfers of Nvidia chips.',
+      description: 'Prosecutors filed criminal charges over illegal international transfers affecting global AI semiconductor supply chains.',
       url: 'https://www.theguardian.com/technology/megaspeed-a',
       canonicalUrl: 'https://www.theguardian.com/technology/megaspeed-a',
       publishedAt: '2026-12-28T07:00:00.000Z',
@@ -1053,7 +1053,7 @@ describe('Event-level deduplication', () => {
       sourceName: 'NPR — Technology',
       category: 'Technology & Society',
       headline: 'Singapore charges Megaspeed over alleged illegal transfers of Nvidia AI chips',
-      description: 'Authorities accused the firm of routing Nvidia chips illegally.',
+      description: 'Authorities accused the firm of routing Nvidia chips illegally across global export control supply chains.',
       url: 'https://www.npr.org/2026/12/28/megaspeed-b',
       canonicalUrl: 'https://www.npr.org/2026/12/28/megaspeed-b',
       publishedAt: '2026-12-28T06:45:00.000Z',

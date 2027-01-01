@@ -40,6 +40,7 @@ import {
   mapStoredMorningDraftToDraftEdition,
   markPendingMorningDraftPublished,
   syncScheduledContentHistory,
+  type DraftTrigger,
   type ScheduledStatusSnapshot,
 } from './utils/scheduledDraft';
 import { sortPublishedEditionsDesc } from './utils/sharedEditionSchema';
@@ -75,6 +76,7 @@ export default function App() {
   const [scheduledStatus, setScheduledStatus] = useState<ScheduledStatusSnapshot | null>(null);
   const [scheduledStorageError, setScheduledStorageError] = useState<string>('');
   const [scheduledDraftToReview, setScheduledDraftToReview] = useState<Edition | null>(null);
+  const [scheduledDraftTrigger, setScheduledDraftTrigger] = useState<DraftTrigger | undefined>(undefined);
   const [scheduledActionBusy, setScheduledActionBusy] = useState(false);
   const [notice, setNotice] = useState<string>('');
 
@@ -122,6 +124,7 @@ export default function App() {
         setScheduledStatus(null);
         setScheduledStorageError('');
         setScheduledDraftToReview(null);
+        setScheduledDraftTrigger(undefined);
         setGeneratorOpen(false);
       }
     });
@@ -387,6 +390,7 @@ export default function App() {
     try {
       setGeneratorOpen(false);
       setScheduledDraftToReview(null);
+      setScheduledDraftTrigger(undefined);
       setScheduledStatus(null);
       setScheduledStorageError('');
       await signOutAdmin();
@@ -428,6 +432,7 @@ export default function App() {
       }
       const mapped = mapStoredMorningDraftToDraftEdition(stored, publishedEditions.length + 1);
       setScheduledDraftToReview(mapped);
+      setScheduledDraftTrigger(stored.trigger);
       setGeneratorOpen(true);
     } catch (err) {
       showNotice(
@@ -444,6 +449,7 @@ export default function App() {
     try {
       await discardPendingMorningDraft(authUser, dateKey);
       setScheduledDraftToReview(null);
+      setScheduledDraftTrigger(undefined);
       await refreshScheduledStatus();
       showNotice(`Scheduled draft for ${dateKey} (IST) discarded.`);
     } catch (err) {
@@ -465,6 +471,7 @@ export default function App() {
       const updatedHistory = mergeHistoryWithEditions(createEmptyContentHistory(), allOfficial);
       await markPendingMorningDraftPublished(authUser, dateKey, updatedHistory);
       setScheduledDraftToReview(null);
+      setScheduledDraftTrigger(undefined);
       await refreshScheduledStatus();
       if (!publishedEdition) {
         showNotice(`Draft status for ${dateKey} synced with published archive.`);
@@ -624,11 +631,13 @@ export default function App() {
             sharedEditions={publishedEditions}
             authUser={authUser}
             initialDraft={scheduledDraftToReview}
+            draftTrigger={scheduledDraftTrigger}
             isScheduledDraft={Boolean(scheduledDraftToReview)}
             scheduledStatus={scheduledStatus}
             onClose={() => {
               setGeneratorOpen(false);
               setScheduledDraftToReview(null);
+              setScheduledDraftTrigger(undefined);
             }}
             onEditionPublished={handleEditionPublished}
             onScheduledDraftPublished={handleScheduledDraftPublished}

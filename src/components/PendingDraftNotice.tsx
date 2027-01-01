@@ -1,6 +1,6 @@
 import { AlertCircle, CheckCircle2, FileClock, Loader2, Trash2 } from 'lucide-react';
-import { formatPublicationTimestampUtc } from '../utils/editions';
-import type { ScheduledStatusSnapshot } from '../utils/scheduledDraft';
+import { formatPublicationTimestampIst } from '../utils/editions';
+import { formatDraftTriggerLabel, type ScheduledStatusSnapshot } from '../utils/scheduledDraft';
 
 interface PendingDraftNoticeProps {
   isAdmin: boolean;
@@ -114,8 +114,9 @@ export function PendingDraftNotice({
               </p>
             </div>
             <p className="leading-relaxed opacity-90">
-              Unpublished draft created {formatPublicationTimestampUtc(summary.createdAt || summary.generatedAt)}{' '}
-              under the strict 24-hour freshness window ({summary.storyCount} stories).
+              Unpublished draft created {formatPublicationTimestampIst(summary.createdAt || summary.generatedAt)}{' '}
+              · Origin: {formatDraftTriggerLabel(summary.trigger)} · Strict 24-hour freshness window (
+              {summary.storyCount} stories).
               {summary.leadHeadline ? ` Lead: “${summary.leadHeadline}”.` : ''}
             </p>
           </div>
@@ -164,7 +165,7 @@ export function PendingDraftNotice({
                 {latest.attemptCount})
               </p>
               <p className="leading-relaxed opacity-95">
-                {latest.reason} Recorded {formatPublicationTimestampUtc(latest.timestamp)}.
+                {latest.reason} Recorded {formatPublicationTimestampIst(latest.timestamp)}.
               </p>
             </div>
           </div>

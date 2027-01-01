@@ -19,7 +19,7 @@ import {
 import type { Edition, GenerationApiResponse, RssSourceInfo } from '../types/edition';
 import {
   formatArticleAgeLabel,
-  formatPublicationTimestampUtc,
+  formatPublicationTimestampIst,
   isSafeExternalHttpUrl,
   isStoryOlderThan24h,
   mapGeneratedResponseToDraftEdition,
@@ -36,13 +36,18 @@ import {
   saveSelectedSourceIds,
 } from '../utils/storage';
 
-import type { ScheduledStatusSnapshot } from '../utils/scheduledDraft';
+import {
+  formatDraftTriggerLabel,
+  type DraftTrigger,
+  type ScheduledStatusSnapshot,
+} from '../utils/scheduledDraft';
 
 interface GenerateEditionModalProps {
   open: boolean;
   sharedEditions: Edition[];
   authUser: User | null;
   initialDraft?: Edition | null;
+  draftTrigger?: DraftTrigger;
   isScheduledDraft?: boolean;
   scheduledStatus?: ScheduledStatusSnapshot | null;
   onClose: () => void;
@@ -56,6 +61,7 @@ export function GenerateEditionModal({
   sharedEditions,
   authUser,
   initialDraft = null,
+  draftTrigger,
   isScheduledDraft = false,
   scheduledStatus = null,
   onClose,
@@ -410,15 +416,18 @@ export function GenerateEditionModal({
               <p>
                 <strong>
                   Unpublished draft · Issue No. {draftEdition.issueNumber} · {draftEdition.isoDate}{' '}
-                  (UTC) · {draftEdition.totalReadMinutes} min read.
+                  (IST) · {draftEdition.totalReadMinutes} min read.
                 </strong>{' '}
                 Review the stories, original publication timestamps, and educational content below
                 before publishing. Visitors will only see this edition after you explicitly publish
                 it.
               </p>
               <p className="text-[11px] opacity-90">
-                Generated {formatPublicationTimestampUtc(draftEdition.generatedAt)} · Freshness
-                window:{' '}
+                Generated {formatPublicationTimestampIst(draftEdition.generatedAt)}
+                {isScheduledDraft
+                  ? ` · Origin: ${formatDraftTriggerLabel(draftTrigger ?? scheduledStatus?.pendingDraftSummary?.trigger)}`
+                  : ''}{' '}
+                · Freshness window:{' '}
                 {draftEdition.freshnessWindowHours === 48
                   ? 'Approved 48-hour fallback'
                   : 'Last 24 hours (strict default)'}
@@ -497,7 +506,7 @@ export function GenerateEditionModal({
                         )}
                       </div>
                       <p className="text-[11px] text-[#63615B] dark:text-[#A8A69E] tabular-nums">
-                        Published {formatPublicationTimestampUtc(story.source.publishedAt)}
+                        Published {formatPublicationTimestampIst(story.source.publishedAt)}
                         {ageLabel ? ` (${ageLabel} before draft)` : ''}
                         {isOlder && (
                           <span className="ml-2 font-semibold text-[#7C4D0C] dark:text-[#FDE68A]">

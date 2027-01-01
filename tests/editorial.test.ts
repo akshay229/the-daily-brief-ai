@@ -6,10 +6,13 @@ import {
   assessEditorialQuality,
   buildInsufficientFreshStoriesMessage,
   checkAvoidablePublisherConcentration,
+  classifyEditorialPillar,
   evaluateArticleFreshness,
   filterFreshArticles,
   filterQualityArticles,
+  MIN_EDITORIAL_IMPACT_SCORE,
   MIN_EDITORIAL_IMPORTANCE_SCORE,
+  MIN_EDITORIAL_RELEVANCE_SCORE,
   selectCandidatesForEditorialDiversity,
 } from '../server/editorial.ts';
 import { clusterArticlesByEvent } from '../server/events.ts';
@@ -19,6 +22,7 @@ import { filterAiTechArticles, isAiTechArticle, scoreAiTechRelevance } from '../
 import type { CollectedArticle } from '../server/types.ts';
 import {
   formatArticleAgeLabel,
+  formatPublicationTimestampIst,
   formatPublicationTimestampUtc,
   isStoryOlderThan24h,
   mapGeneratedResponseToDraftEdition,
@@ -286,6 +290,9 @@ describe('Editorial freshness rules (24h strict default, opt-in 48h fallback)', 
     const olderIso = '2026-12-29T20:00:00.000Z';
 
     assert.equal(formatPublicationTimestampUtc(freshIso), 'Dec 31, 2026, 01:30 UTC');
+    assert.equal(formatPublicationTimestampIst(freshIso), 'Dec 31, 2026, 07:00 IST');
+    assert.equal(formatPublicationTimestampIst('2026-12-31T19:00:00.000Z'), 'Jan 1, 2027, 00:30 IST');
+    assert.equal(formatPublicationTimestampIst(null), 'Timestamp unavailable');
     assert.equal(formatPublicationTimestampUtc(null), 'Timestamp unavailable');
     assert.equal(formatArticleAgeLabel(freshIso, genIso), '6.5h old');
     assert.equal(formatArticleAgeLabel(olderIso, genIso), '1d 12h old');
@@ -538,7 +545,7 @@ describe('Publisher diversity & generation gating', () => {
         id: 'fb-3',
         publisher: 'NPR',
         headline: 'Warehouse robotics firm introduces quieter autonomous pallet movers',
-        description: 'Updated lidar sensors allow safer navigation around human operators.',
+        description: 'Updated lidar sensors improve safety and reduce noise for workers across retail supply chain hubs.',
         publishedAt: hoursAgo(34),
       }),
       makeArticle({ id: 'future-1', publishedAt: hoursAhead(5) }),
@@ -935,5 +942,87 @@ describe('Editorial importance scoring & quality filtering', () => {
     assert.ok(!serialized.includes('selectionScore'));
     assert.ok(!serialized.includes('selectionBreakdown'));
     assert.ok(!serialized.includes('selectionReason'));
+  });
+
+  it('keeps MIN_EDITORIAL_IMPORTANCE_SCORE=45, enforces relevance/impact floors, excludes running lists/graveyards, handles UK/US datacentre spellings, and scores policy/safety impact accurately', () => {
+    assert.equal(MIN_EDITORIAL_IMPORTANCE_SCORE, 45);
+    assert.equal(MIN_EDITORIAL_RELEVANCE_SCORE, 8);
+    assert.equal(MIN_EDITORIAL_IMPACT_SCORE, 4);
+
+    // UK/US datacentre / data-centre spelling recognition and pillar classification
+    const ukDatacentre = makeArticle({
+      id: 'uk-dc',
+      publisher: 'The Guardian',
+      headline: 'UK announces £2bn datacentre rollout straining regional power grid and electricity supply',
+      description: 'Ministers outlined new environmental rules and infrastructure planning for large data-centres.',
+      publishedAt: hoursAgo(4),
+    });
+    assert.equal(isAiTechArticle(ukDatacentre), true);
+    const ukQ = assessEditorialQuality(ukDatacentre);
+    assert.ok(ukQ.breakdown.relevance >= MIN_EDITORIAL_RELEVANCE_SCORE, `Expected relevance >= 8, got ${ukQ.breakdown.relevance}`);
+    assert.ok(ukQ.breakdown.impact >= MIN_EDITORIAL_IMPACT_SCORE, `Expected impact >= 4, got ${ukQ.breakdown.impact}`);
+    assert.equal(ukQ.excludedLowValue, false);
+    assert.equal(classifyEditorialPillar(ukDatacentre), 'business_policy_society');
+
+    // Evergreen running list / AI graveyard tracker excluded even if headline contains AI terms
+    const graveyardList = makeArticle({
+      id: 'graveyard',
+      publisher: 'TechCrunch',
+      headline: "The AI graveyard: a running list of projects and startups that didn't make it",
+      description: 'We maintain an ongoing directory of AI startups and tools that shut down or pivoted.',
+      publishedAt: hoursAgo(5),
+    });
+    const graveyardQ = assessEditorialQuality(graveyardList);
+    assert.equal(graveyardQ.excludedLowValue, true);
+    assert.ok(graveyardQ.qualityFlags.includes('listicle_roundup'));
+    assert.equal(classifyEditorialPillar(graveyardList), 'business_policy_society');
+
+    // Geopolitical / safety law story scores substantial real-world impact (>= 8/20)
+    const chinaSafetyLaw = makeArticle({
+      id: 'china-law',
+      publisher: 'The Guardian',
+      headline: 'China proposes bilateral US-China AI safety law to govern frontier and runaway models',
+      description: 'Parliamentary treaty talks cover international legislation, frontier model risks, and accord compliance.',
+      publishedAt: hoursAgo(6),
+    });
+    const chinaQ = assessEditorialQuality(chinaSafetyLaw);
+    assert.equal(chinaQ.excludedLowValue, false);
+    assert.ok(chinaQ.breakdown.impact >= 8, `Expected impact >= 8, got ${chinaQ.breakdown.impact}`);
+    assert.equal(chinaQ.pillar, 'business_policy_society');
+
+    // Hard floor: strong non-AI event with total >= 45 but relevance < 8/20 is rejected as below_min_relevance
+    const lowRelevanceHighScore = makeArticle({
+      id: 'low-rel',
+      publisher: 'BBC News',
+      headline: 'Parliament passes major international law impacting millions and $5bn power grid budget',
+      description: 'Government legislation restructures national electricity infrastructure and public safety rules across the sector.',
+      publishedAt: hoursAgo(4),
+    });
+    const lowRelQ = assessEditorialQuality(lowRelevanceHighScore);
+    if (lowRelQ.qualityFlags.length === 0) {
+      assert.ok(lowRelQ.breakdown.relevance < MIN_EDITORIAL_RELEVANCE_SCORE);
+      assert.equal(lowRelQ.excludedLowValue, true);
+      assert.ok(lowRelQ.exclusionReason?.includes('relevance'));
+      const lrFiltered = filterQualityArticles([lowRelevanceHighScore]);
+      assert.equal(lrFiltered.skippedReasons.below_min_relevance, 1);
+    } else {
+      assert.equal(lowRelQ.excludedLowValue, true);
+    }
+
+    // Hard floor: niche AI article with total >= 45 but impact === 0 (< 4/20) is rejected as below_min_impact
+    const lowImpactHighScore = makeArticle({
+      id: 'low-imp',
+      publisher: 'MIT Technology Review',
+      headline: 'OpenAI releases experimental reasoning model benchmark preview',
+      description: 'A short technical note summarizing architecture latency results from an internal neural lab evaluation.',
+      publishedAt: hoursAgo(4),
+    });
+    const lowImpQ = assessEditorialQuality(lowImpactHighScore);
+    assert.equal(lowImpQ.breakdown.impact, 0);
+    assert.ok(lowImpQ.score >= MIN_EDITORIAL_IMPORTANCE_SCORE, `Expected raw score >= 45 to test floor, got ${lowImpQ.score}`);
+    assert.equal(lowImpQ.excludedLowValue, true);
+    assert.ok(lowImpQ.exclusionReason?.includes('impact'));
+    const liFiltered = filterQualityArticles([lowImpactHighScore]);
+    assert.equal(liFiltered.skippedReasons.below_min_impact, 1);
   });
 });

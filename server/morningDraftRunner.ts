@@ -7,6 +7,7 @@ import {
   DraftStorageError,
   getScheduledIstDateKey,
   type DraftStore,
+  type DraftTrigger,
   type MorningDraftRunStatus,
 } from './scheduler.ts';
 import { loadConfiguredSources } from './sources.ts';
@@ -43,11 +44,12 @@ export type MorningDraftRunResult =
       dateKey: string;
       timezone: 'Asia/Kolkata';
       status: 'draft';
+      trigger: DraftTrigger;
       autoPublished: false;
       createdAt: string;
       generatedAt: string;
-      scheduledForUtc: string;
-      scheduledForIst: string;
+      scheduledForUtc: string | null;
+      scheduledForIst: string | null;
       freshnessWindowHours: 24;
       storyCount: number;
     }
@@ -76,6 +78,7 @@ export type MorningDraftRunResult =
 
 export interface RunMorningDraftOptions {
   draftStore: DraftStore;
+  trigger?: DraftTrigger;
   nowMs?: number;
   contentHistoryOverride?: unknown;
   collectNewsFn?: typeof collectNewsFromSources;
@@ -103,6 +106,7 @@ export async function runMorningDraftGeneration(
 ): Promise<MorningDraftRunResult> {
   const {
     draftStore,
+    trigger = 'scheduled',
     nowMs = Date.now(),
     contentHistoryOverride,
     collectNewsFn,
@@ -208,7 +212,7 @@ export async function runMorningDraftGeneration(
 
       let draft;
       try {
-        draft = await draftStore.saveGeneratedDraft(dateKey, pipelineResult, nowIso);
+        draft = await draftStore.saveGeneratedDraft(dateKey, pipelineResult, nowIso, trigger);
       } catch (saveErr) {
         // Concurrent create-only conflict (GitHub HTTP 422 -> DRAFT_ALREADY_EXISTS)
         if (saveErr instanceof DraftStorageError && saveErr.code === 'DRAFT_ALREADY_EXISTS') {
@@ -233,11 +237,12 @@ export async function runMorningDraftGeneration(
         dateKey,
         timezone: 'Asia/Kolkata',
         status: 'draft',
+        trigger: draft.trigger ?? trigger,
         autoPublished: false,
         createdAt: draft.createdAt,
         generatedAt: draft.generatedAt,
-        scheduledForUtc: draft.scheduledForUtc,
-        scheduledForIst: draft.scheduledForIst,
+        scheduledForUtc: draft.scheduledForUtc ?? null,
+        scheduledForIst: draft.scheduledForIst ?? null,
         freshnessWindowHours: 24,
         storyCount: draft.edition.stories.length,
       };

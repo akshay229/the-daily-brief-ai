@@ -55,7 +55,7 @@ const MOCK_AI_TECH_ARTICLES: CollectedArticle[] = [
     sourceName: 'TechCrunch — Artificial Intelligence',
     category: 'Artificial Intelligence',
     headline: 'Warehouse robotics firm launches quieter autonomous pallet movers',
-    description: 'New robot sensors allow safer navigation around human warehouse staff.',
+    description: 'New robot sensors improve safety for warehouse workers across major retail supply chain hubs.',
     url: 'https://techcrunch.com/2026/12/28/warehouse-robots',
     canonicalUrl: 'https://techcrunch.com/2026/12/28/warehouse-robots',
     publishedAt: nowHoursAgo(6),

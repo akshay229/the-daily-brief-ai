@@ -143,12 +143,21 @@ export function toUtcDateKey(dateInput: Date | string, nowMs = Date.now()): stri
   return `${y}-${m}-${d}`;
 }
 
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
+export function toIstDateKey(dateInput: Date | string, nowMs = Date.now()): string {
+  const parsed = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
+  const safeDate = Number.isNaN(parsed.getTime()) ? new Date(nowMs) : parsed;
+  const istDate = new Date(safeDate.getTime() + IST_OFFSET_MS);
+  const y = istDate.getUTCFullYear();
+  const m = String(istDate.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(istDate.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 function isFutureDateKey(dateKey: string, nowMs = Date.now()): boolean {
-  const todayKey = toUtcDateKey(new Date(nowMs), nowMs);
-  // Allow +1 day UTC tolerance only for edge timezone rollovers
-  const tomorrow = new Date(nowMs + 24 * 60 * 60 * 1000);
-  const tomorrowKey = toUtcDateKey(tomorrow, nowMs);
-  return dateKey > tomorrowKey && dateKey > todayKey;
+  const todayIstKey = toIstDateKey(new Date(nowMs), nowMs);
+  return dateKey > todayIstKey;
 }
 
 function fail(statusCode: number, code: string, error: string): PublishValidationResult {
@@ -179,7 +188,7 @@ export function validateEditionForPublish(
     return fail(
       400,
       'INVALID_EDITION_DATE',
-      'Published editions require a valid canonical UTC date key (YYYY-MM-DD).'
+      'Published editions require a valid canonical IST date key (YYYY-MM-DD).'
     );
   }
 

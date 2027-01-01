@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { buildApp } from '../server.ts';
 import { validateEditionForPublish } from '../server/publish.ts';
 import { ArchiveView } from '../src/components/ArchiveView';
+import { BriefingSection } from '../src/components/BriefingSection';
 import { SAMPLE_EDITIONS } from '../src/data/editions';
 import type { Edition } from '../src/types/edition';
 import { mapGeneratedResponseToDraftEdition } from '../src/utils/editions';
@@ -335,6 +336,53 @@ describe('Shared edition validation & canonicalization', () => {
       `Expected 8-10 min reading duration, got ${draft.totalReadMinutes}`
     );
   });
+
+  it('uses Asia/Kolkata (IST) for draft date keys, date labels, and publish future-date checks across UTC midnight', () => {
+    const rolloverUtcIso = '2026-12-31T19:00:00.000Z'; // 2027-01-01 00:30 IST (Friday)
+    const rolloverNowMs = Date.parse(rolloverUtcIso);
+    const draft = mapGeneratedResponseToDraftEdition({
+      edition: {
+        stories: buildValidDraftEdition('2027-01-01').stories.map((s) => ({
+          category: s.category,
+          headline: s.headline,
+          originalHeadline: s.originalHeadline ?? s.headline,
+          readingTimeMinutes: s.readingTimeMinutes,
+          summary: s.summary,
+          whyItMatters: s.whyItMatters,
+          whatCanWeLearn: s.whatCanWeLearn ?? '',
+          publisher: s.source.publication,
+          sourceUrl: s.source.url ?? '',
+          sourcePublishedAt: s.source.publishedAt ?? null,
+        })),
+        learningTopic: buildValidDraftEdition('2027-01-01').learningTopic,
+        wordOfTheDay: buildValidDraftEdition('2027-01-01').wordOfTheDay,
+        didYouKnow: buildValidDraftEdition('2027-01-01').didYouKnow,
+        quiz: buildValidDraftEdition('2027-01-01').quiz.map((q) => ({
+          prompt: q.prompt,
+          options: q.options,
+          correctIndex: q.correctIndex,
+          explanation: q.explanation,
+          sourceSection: q.sourceSection,
+        })),
+      },
+      generatedAt: rolloverUtcIso,
+      model: 'gemini-helium',
+      sourcesSummary: [],
+      collectedCount: 9,
+      duplicatesRemoved: 0,
+    }, 3);
+
+    assert.equal(draft.id, '2027-01-01');
+    assert.equal(draft.isoDate, '2027-01-01');
+    assert.equal(draft.dateLabel, 'January 1, 2027');
+    assert.equal(draft.dayOfWeek, 'Friday');
+
+    // validateEditionForPublish accepts current IST date during UTC rollover and rejects tomorrow IST
+    assert.equal(validateEditionForPublish(draft, [], rolloverNowMs).ok, true);
+    const futureIst = validateEditionForPublish(buildValidDraftEdition('2027-01-02'), [], rolloverNowMs);
+    assert.equal(futureIst.ok, false);
+    if (!futureIst.ok) assert.equal(futureIst.code, 'FUTURE_EDITION_DATE');
+  });
 });
 
 describe('POST /api/editions/verify-publish authorization & duplicate prevention', () => {
@@ -445,5 +493,33 @@ describe('ArchiveView admin-only removal visibility', () => {
       })
     );
     assert.ok(adminHtml.includes('>Remove<'));
+  });
+});
+
+describe('BriefingSection IST-only publication timestamps', () => {
+  it('renders original UTC ISO story timestamps strictly in IST for readers while preserving UTC in source data', () => {
+    const edition = buildValidDraftEdition('2026-12-31');
+    // 2026-12-31T01:30:00.000Z = Dec 31, 2026, 07:00 IST
+    edition.stories[0].source.publishedAt = '2026-12-31T01:30:00.000Z';
+    edition.stories[1].source.publishedAt = '2026-12-31T19:15:00.000Z'; // Jan 1, 2027, 00:45 IST
+    edition.stories[2].source.publishedAt = '2026-12-30T20:00:00.000Z'; // Dec 31, 2026, 01:30 IST
+
+    const html = renderToStaticMarkup(
+      React.createElement(BriefingSection, {
+        editionType: 'generated',
+        editionGeneratedAt: '2027-01-01T00:00:00.000Z',
+        stories: edition.stories,
+        savedStories: [],
+        onToggleSaveStory: () => {},
+        onInspectSource: () => {},
+      })
+    );
+
+    assert.ok(html.includes('Dec 31, 2026, 07:00 IST'));
+    assert.ok(html.includes('Jan 1, 2027, 00:45 IST'));
+    assert.ok(html.includes('Dec 31, 2026, 01:30 IST'));
+    assert.ok(!html.includes(' UTC'));
+    // Stored source data remains original UTC ISO string
+    assert.equal(edition.stories[0].source.publishedAt, '2026-12-31T01:30:00.000Z');
   });
 });

@@ -14,6 +14,7 @@ import {
   DraftStorageError,
   MORNING_DRAFT_SCHEDULE,
   getScheduledIstDateKey,
+  resolveDraftTriggerFromEnv,
 } from '../server/scheduler.ts';
 import {
   ADMIN_EMAIL,
@@ -868,6 +869,46 @@ describe('Phase 3A: Admin-only PendingDraftNotice recovery & storage error rende
     );
     assert.ok(errorHtml.includes('Private draft storage unavailable'));
     assert.ok(errorHtml.includes('not configured'));
+
+    // Backward compatibility: older draft summary without `trigger` renders cleanly
+    const legacyStatus = {
+      ...baseStatus,
+      pendingDraftSummary: { ...baseStatus.pendingDraftSummary },
+    };
+    delete (legacyStatus.pendingDraftSummary as { trigger?: string }).trigger;
+    const legacyHtml = renderToStaticMarkup(
+      React.createElement(PendingDraftNotice, {
+        isAdmin: true,
+        status: legacyStatus,
+        onReviewDraft: () => {},
+        onDiscardDraft: () => {},
+        onOpenManualGenerator: () => {},
+      })
+    );
+    assert.ok(legacyHtml.includes('Origin: Stored Draft'));
+    assert.ok(legacyHtml.includes('07:00 IST'));
+    assert.ok(!legacyHtml.includes(' UTC'));
+
+    // Manual workflow dispatch origin label renders distinctly
+    const manualStatus = {
+      ...baseStatus,
+      pendingDraftSummary: {
+        ...baseStatus.pendingDraftSummary,
+        trigger: 'manual_dispatch' as const,
+        scheduledForUtc: null,
+        scheduledForIst: null,
+      },
+    };
+    const manualHtml = renderToStaticMarkup(
+      React.createElement(PendingDraftNotice, {
+        isAdmin: true,
+        status: manualStatus,
+        onReviewDraft: () => {},
+        onDiscardDraft: () => {},
+        onOpenManualGenerator: () => {},
+      })
+    );
+    assert.ok(manualHtml.includes('Origin: Manual Workflow Dispatch'));
   });
 });
 
@@ -1061,6 +1102,66 @@ describe('Phase 3A: Direct morning draft CLI execution (Option C)', () => {
     assert.equal(statusFile?.latestStatus.outcome, 'failed');
     assert.equal(statusFile?.latestStatus.code, 'GENERATION_FAILED');
   });
+
+  it('distinguishes manual workflow_dispatch, scheduled cron, and manual CLI triggers and preserves stored IST dateKey', async () => {
+    assert.equal(resolveDraftTriggerFromEnv({ GITHUB_EVENT_NAME: 'schedule' }), 'scheduled');
+    assert.equal(resolveDraftTriggerFromEnv({ GITHUB_EVENT_NAME: 'workflow_dispatch' }), 'manual_dispatch');
+    assert.equal(resolveDraftTriggerFromEnv({}), 'manual_cli');
+    assert.equal(resolveDraftTriggerFromEnv({ DRAFT_TRIGGER: 'manual_api' }), 'manual_api');
+
+    // Manual workflow dispatch -> trigger=manual_dispatch, scheduledForUtc/Ist=null
+    const ghManual = createMockGitHubRepo();
+    const outManual: string[] = [];
+    const manualCode = await executeMorningDraftCli({
+      env: { ...validEnv, GITHUB_EVENT_NAME: 'workflow_dispatch' },
+      draftStore: ghManual.createStore(),
+      nowMs: Date.parse('2026-12-31T19:00:00.000Z'), // 2027-01-01 00:30 IST
+      collectNewsFn: async () => ({
+        articles: makeFreshArticles(Date.parse('2026-12-31T19:00:00.000Z')),
+        diagnostics: [{ sourceId: 'npr-tech', publisher: 'NPR', name: 'NPR — Technology', succeeded: true, itemCount: 3 }],
+        duplicatesRemoved: 0,
+      }),
+      generateEditionFn: async (selected) =>
+        makeGeneratedResult(selected, Date.parse('2026-12-31T19:00:00.000Z')),
+      stdout: (line) => outManual.push(line),
+      stderr: () => {},
+    });
+    assert.equal(manualCode, 0);
+    assert.ok(outManual.join('\n').includes('trigger=manual_dispatch'));
+    const savedManual = ghManual.readParsed<StoredMorningDraftPayload>('drafts/2027-01-01.json');
+    assert.ok(savedManual);
+    assert.equal(savedManual.trigger, 'manual_dispatch');
+    assert.equal(savedManual.scheduledForUtc, null);
+    assert.equal(savedManual.scheduledForIst, null);
+
+    // Mapping stored draft preserves IST dateKey verbatim even when generatedAt is previous UTC day
+    const mappedDraft = mapStoredMorningDraftToDraftEdition(savedManual, 1);
+    assert.equal(mappedDraft.id, '2027-01-01');
+    assert.equal(mappedDraft.isoDate, '2027-01-01');
+    assert.equal(mappedDraft.dateLabel, 'January 1, 2027');
+
+    // Genuine cron schedule -> trigger=scheduled with scheduledForUtc & scheduledForIst populated
+    const ghCron = createMockGitHubRepo();
+    const cronCode = await executeMorningDraftCli({
+      env: { ...validEnv, GITHUB_EVENT_NAME: 'schedule' },
+      draftStore: ghCron.createStore(),
+      nowMs: FIXED_NOW_MS,
+      collectNewsFn: async () => ({
+        articles: makeFreshArticles(),
+        diagnostics: [{ sourceId: 'npr-tech', publisher: 'NPR', name: 'NPR — Technology', succeeded: true, itemCount: 3 }],
+        duplicatesRemoved: 0,
+      }),
+      generateEditionFn: async (selected) => makeGeneratedResult(selected),
+      stdout: () => {},
+      stderr: () => {},
+    });
+    assert.equal(cronCode, 0);
+    const savedCron = ghCron.readParsed<StoredMorningDraftPayload>(`drafts/${FIXED_IST_DATE}.json`);
+    assert.ok(savedCron);
+    assert.equal(savedCron.trigger, 'scheduled');
+    assert.equal(savedCron.scheduledForUtc, '2026-12-31T01:30:00.000Z');
+    assert.equal(savedCron.scheduledForIst, '2026-12-31 07:00 IST');
+  });
 });
 
 describe('Phase 3A: GitHub Actions morning draft workflow (Option C)', () => {
@@ -1102,6 +1203,7 @@ describe('Phase 3A: GitHub Actions morning draft workflow (Option C)', () => {
     assert.ok(content.includes('GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}'));
     assert.ok(content.includes('GITHUB_DRAFT_TOKEN: ${{ secrets.DRAFT_REPO_TOKEN }}'));
     assert.ok(content.includes('GITHUB_DRAFT_REPO: ${{ secrets.DRAFT_REPO_NAME }}'));
+    assert.ok(content.includes('GITHUB_EVENT_NAME: ${{ github.event_name }}'));
     assert.ok(!content.includes('secrets.GITHUB_DRAFT_TOKEN'));
     assert.ok(!content.includes('secrets.GITHUB_DRAFT_REPO'));
     assert.ok(!content.includes('secrets.DAILY_BRIEF_APP_URL'));
