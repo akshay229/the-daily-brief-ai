@@ -6,11 +6,14 @@ import {
   MORNING_DRAFT_SCHEDULE,
   formatScheduledForIstLabel,
   formatScheduledForUtcIso,
+  sanitizePipelineCounts,
+  sanitizeQualitySkippedReasons,
   summarizePendingDraft,
   validateEditionDateKey,
   type DraftStore,
   type DraftTrigger,
   type DuplicateSkipResult,
+  type MorningDraftPipelineCounts,
   type MorningDraftRunStatus,
   type ScheduledStatusSnapshot,
   type StoredMorningDraft,
@@ -641,10 +644,14 @@ export class GitHubDraftStore implements DraftStore {
     code: string;
     reason: string;
     eligibleCount?: number;
+    qualitySkippedReasons?: Record<string, number>;
+    pipelineCounts?: MorningDraftPipelineCounts;
     nowIso?: string;
   }): Promise<MorningDraftRunStatus> {
     const validKey = validateEditionDateKey(params.dateKey);
     const nowIso = params.nowIso ?? new Date().toISOString();
+    const cleanReasons = sanitizeQualitySkippedReasons(params.qualitySkippedReasons);
+    const cleanCounts = sanitizePipelineCounts(params.pipelineCounts);
     let recorded!: MorningDraftRunStatus;
 
     await this.updateStatusFile((current) => {
@@ -659,6 +666,8 @@ export class GitHubDraftStore implements DraftStore {
         ...(typeof params.eligibleCount === 'number'
           ? { eligibleCount: params.eligibleCount }
           : {}),
+        ...(cleanReasons ? { qualitySkippedReasons: cleanReasons } : {}),
+        ...(cleanCounts ? { pipelineCounts: cleanCounts } : {}),
         attemptCount: priorForDate + 1,
         freshnessWindowHours: 24,
         autoPublished: false,
@@ -722,6 +731,15 @@ export class GitHubDraftStore implements DraftStore {
     await this.updateStatusFile((current) => {
       const priorForDate =
         current.latestStatus?.dateKey === validKey ? current.latestStatus.attemptCount : 0;
+      const cleanReasons = sanitizeQualitySkippedReasons(payload.qualitySkippedReasons);
+      const cleanCounts = sanitizePipelineCounts({
+        collectedCount: payload.collectedCount,
+        duplicatesRemoved: payload.duplicatesRemoved,
+        historySkippedCount: payload.historySkippedCount,
+        offTopicSkippedCount: payload.offTopicSkippedCount,
+        lowValueSkippedCount: payload.lowValueSkippedCount,
+        eventsMergedCount: payload.eventsMergedCount,
+      });
       const statusEntry: MorningDraftRunStatus = {
         outcome: 'succeeded',
         dateKey: validKey,
@@ -729,6 +747,8 @@ export class GitHubDraftStore implements DraftStore {
         code: 'DRAFT_READY',
         reason: `Created unpublished ${runLabel} draft for ${validKey} (IST, strict 24-hour window). Awaiting administrator review.`,
         eligibleCount: payload.collectedCount,
+        ...(cleanReasons ? { qualitySkippedReasons: cleanReasons } : {}),
+        ...(cleanCounts ? { pipelineCounts: cleanCounts } : {}),
         attemptCount: priorForDate + 1,
         freshnessWindowHours: 24,
         autoPublished: false,

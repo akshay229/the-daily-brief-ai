@@ -6,8 +6,11 @@ import type { collectNewsFromSources } from './rss.ts';
 import {
   DraftStorageError,
   getScheduledIstDateKey,
+  sanitizePipelineCounts,
+  sanitizeQualitySkippedReasons,
   type DraftStore,
   type DraftTrigger,
+  type MorningDraftPipelineCounts,
   type MorningDraftRunStatus,
 } from './scheduler.ts';
 import { loadConfiguredSources } from './sources.ts';
@@ -72,6 +75,8 @@ export type MorningDraftRunResult =
       error: string;
       freshnessWindowHours: 24;
       eligibleCount?: number;
+      qualitySkippedReasons?: Record<string, number>;
+      pipelineCounts?: MorningDraftPipelineCounts;
       autoPublished: false;
       runStatus?: MorningDraftRunStatus;
     };
@@ -190,11 +195,31 @@ export async function runMorningDraftGeneration(
       });
 
       if (!pipelineResult.ok) {
+        const failedFeedCount = Array.isArray(pipelineResult.diagnostics)
+          ? pipelineResult.diagnostics.filter((d) => !d.succeeded).length
+          : undefined;
+        const qualitySkippedReasons = sanitizeQualitySkippedReasons(
+          pipelineResult.qualitySkippedReasons
+        );
+        const pipelineCounts = sanitizePipelineCounts({
+          excludedTooOldCount: pipelineResult.excludedTooOldCount,
+          excludedFutureCount: pipelineResult.excludedFutureCount,
+          excludedMissingDateCount: pipelineResult.excludedMissingDateCount,
+          offTopicSkippedCount: pipelineResult.offTopicSkippedCount,
+          lowValueSkippedCount: pipelineResult.lowValueSkippedCount,
+          eventsMergedCount: pipelineResult.eventsMergedCount,
+          historySkippedCount: pipelineResult.historySkippedCount,
+          duplicatesRemoved: pipelineResult.duplicatesRemoved,
+          fallback48hEligibleCount: pipelineResult.fallback48hEligibleCount,
+          failedFeedCount,
+        });
         const runStatus = await draftStore.recordFailure({
           dateKey,
           code: pipelineResult.code,
           reason: pipelineResult.error,
           eligibleCount: pipelineResult.eligibleCount,
+          qualitySkippedReasons,
+          pipelineCounts,
           nowIso,
         });
         return {
@@ -205,6 +230,8 @@ export async function runMorningDraftGeneration(
           error: pipelineResult.error,
           freshnessWindowHours: 24,
           eligibleCount: pipelineResult.eligibleCount,
+          ...(qualitySkippedReasons ? { qualitySkippedReasons } : {}),
+          ...(pipelineCounts ? { pipelineCounts } : {}),
           autoPublished: false,
           runStatus,
         };

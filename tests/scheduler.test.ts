@@ -15,6 +15,8 @@ import {
   MORNING_DRAFT_SCHEDULE,
   getScheduledIstDateKey,
   resolveDraftTriggerFromEnv,
+  sanitizePipelineCounts,
+  sanitizeQualitySkippedReasons,
 } from '../server/scheduler.ts';
 import {
   ADMIN_EMAIL,
@@ -1066,6 +1068,157 @@ describe('Phase 3A: Direct morning draft CLI execution (Option C)', () => {
     const statusFile = gh.readParsed<{ latestStatus: { outcome: string; code: string } }>('state/status.json');
     assert.equal(statusFile?.latestStatus.outcome, 'failed');
     assert.equal(statusFile?.latestStatus.code, 'INSUFFICIENT_FRESH_ARTICLES');
+  });
+
+  it('persists sanitized qualitySkippedReasons and pipelineCounts in state/status.json and logs concise failure summaries without secrets', async () => {
+    // Sanitizer rejects unsafe keys, non-finite numbers, negative values, and secret-like strings
+    assert.deepEqual(
+      sanitizeQualitySkippedReasons({
+        below_min_impact: 2.9,
+        reader_callout: 1,
+        'bad-key-with-dash': 5,
+        [TEST_GH_TOKEN]: 9,
+        negative_count: -3,
+      }),
+      { below_min_impact: 2, reader_callout: 1 }
+    );
+    assert.deepEqual(
+      sanitizePipelineCounts({
+        excludedTooOldCount: 10,
+        lowValueSkippedCount: 3,
+        failedFeedCount: -1,
+      }),
+      { excludedTooOldCount: 10, lowValueSkippedCount: 3 }
+    );
+
+    const gh = createMockGitHubRepo();
+    const err: string[] = [];
+    const isoAgo = (h: number) => new Date(FIXED_NOW_MS - h * 3600_000).toISOString();
+    const lowQualityPool: CollectedArticle[] = [
+      {
+        id: 'lq-1',
+        sourceId: 'guardian-tech',
+        publisher: 'The Guardian',
+        sourceName: 'The Guardian — Technology',
+        category: 'Technology',
+        headline: 'The iPhone is turning 20: share your memories',
+        description: 'Unveiled in 2007 with three billion sold. We would like to hear your memories.',
+        url: 'https://www.theguardian.com/technology/2027/jan/01/iphone-memories',
+        canonicalUrl: 'https://www.theguardian.com/technology/2027/jan/01/iphone-memories',
+        publishedAt: isoAgo(3),
+      },
+      {
+        id: 'lq-2',
+        sourceId: 'mit-tech-review',
+        publisher: 'MIT Technology Review',
+        sourceName: 'MIT Technology Review',
+        category: 'AI',
+        headline: 'DeepMind publishes short neural evaluation note',
+        description: 'Internal architecture latency numbers from a controlled benchmark run.',
+        url: 'https://www.technologyreview.com/2027/01/01/neural-note',
+        canonicalUrl: 'https://www.technologyreview.com/2027/01/01/neural-note',
+        publishedAt: isoAgo(4),
+      },
+      {
+        id: 'lq-3',
+        sourceId: 'techcrunch-ai',
+        publisher: 'TechCrunch',
+        sourceName: 'TechCrunch — Artificial Intelligence',
+        category: 'Artificial Intelligence',
+        headline: 'How to turn off AI pop-ups in your editor',
+        description: 'Quick guide to hide pesky sidebar buttons.',
+        url: 'https://techcrunch.com/2027/01/01/how-to-turn-off-ai-popups',
+        canonicalUrl: 'https://techcrunch.com/2027/01/01/how-to-turn-off-ai-popups',
+        publishedAt: isoAgo(5),
+      },
+      {
+        id: 'old-1',
+        sourceId: 'bbc-tech',
+        publisher: 'BBC News',
+        sourceName: 'BBC News — Technology',
+        category: 'Technology',
+        headline: 'Old AI story from two days ago',
+        description: 'Older article outside 24h window.',
+        url: 'https://www.bbc.com/news/old-ai',
+        canonicalUrl: 'https://www.bbc.com/news/old-ai',
+        publishedAt: isoAgo(50),
+      },
+      {
+        id: 'off-1',
+        sourceId: 'npr-tech',
+        publisher: 'NPR',
+        sourceName: 'NPR — Technology',
+        category: 'Technology',
+        headline: 'Premier League football derby recap',
+        description: 'Late goal decided the weekend match.',
+        url: 'https://www.npr.org/2027/01/01/football-recap',
+        canonicalUrl: 'https://www.npr.org/2027/01/01/football-recap',
+        publishedAt: isoAgo(2),
+      },
+    ];
+
+    const exitCode = await executeMorningDraftCli({
+      env: validEnv,
+      draftStore: gh.createStore(),
+      nowMs: FIXED_NOW_MS,
+      collectNewsFn: async () => ({
+        articles: lowQualityPool,
+        diagnostics: [
+          { sourceId: 'guardian-tech', publisher: 'The Guardian', name: 'The Guardian — Technology', succeeded: true, itemCount: 1 },
+          { sourceId: 'broken-feed', publisher: 'Broken', name: 'Broken Feed', succeeded: false, itemCount: 0, error: 'HTTP 503' },
+        ],
+        duplicatesRemoved: 0,
+      }),
+      generateEditionFn: async (selected) => makeGeneratedResult(selected),
+      stdout: () => {},
+      stderr: (line) => err.push(line),
+    });
+
+    assert.equal(exitCode, 1);
+    const statusFile = gh.readParsed<{
+      latestStatus: {
+        outcome: string;
+        code: string;
+        eligibleCount?: number;
+        qualitySkippedReasons?: Record<string, number>;
+        pipelineCounts?: Record<string, number>;
+      };
+    }>('state/status.json');
+
+    assert.equal(statusFile?.latestStatus.outcome, 'failed');
+    assert.equal(statusFile?.latestStatus.code, 'INSUFFICIENT_QUALITY_ARTICLES');
+    assert.equal(statusFile?.latestStatus.eligibleCount, 0);
+    assert.deepEqual(statusFile?.latestStatus.qualitySkippedReasons, {
+      reader_callout: 1,
+      below_min_impact: 1,
+      tutorial_howto: 1,
+    });
+    assert.deepEqual(statusFile?.latestStatus.pipelineCounts, {
+      excludedTooOldCount: 1,
+      excludedFutureCount: 0,
+      excludedMissingDateCount: 0,
+      offTopicSkippedCount: 1,
+      lowValueSkippedCount: 3,
+      duplicatesRemoved: 0,
+      fallback48hEligibleCount: 0,
+      failedFeedCount: 1,
+    });
+
+    const serializedStatus = JSON.stringify(statusFile);
+    assert.ok(!serializedStatus.includes(validEnv.GEMINI_API_KEY));
+    assert.ok(!serializedStatus.includes(validEnv.GITHUB_DRAFT_TOKEN));
+    assert.ok(!serializedStatus.includes(validEnv.GITHUB_DRAFT_REPO));
+
+    const errText = err.join('\n');
+    assert.ok(errText.includes('INSUFFICIENT_QUALITY_ARTICLES'));
+    assert.ok(errText.includes('olderThan24h=1'));
+    assert.ok(errText.includes('offTopic=1'));
+    assert.ok(errText.includes('lowValue=3'));
+    assert.ok(errText.includes('failedFeeds=1'));
+    assert.ok(errText.includes('qualitySkippedReasons={below_min_impact=1,reader_callout=1,tutorial_howto=1}'));
+    assert.ok(!errText.includes(validEnv.GEMINI_API_KEY));
+    assert.ok(!errText.includes(validEnv.GITHUB_DRAFT_TOKEN));
+    assert.ok(!errText.includes(validEnv.GITHUB_DRAFT_REPO));
   });
 
   it('exits non-zero on Gemini generation failures, records status, and scrubs secrets from error logs', async () => {

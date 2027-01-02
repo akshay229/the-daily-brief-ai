@@ -60,6 +60,66 @@ export function resolveDraftTriggerFromEnv(
   return 'manual_cli';
 }
 
+export interface MorningDraftPipelineCounts {
+  collectedCount?: number;
+  excludedTooOldCount?: number;
+  excludedFutureCount?: number;
+  excludedMissingDateCount?: number;
+  offTopicSkippedCount?: number;
+  lowValueSkippedCount?: number;
+  eventsMergedCount?: number;
+  historySkippedCount?: number;
+  duplicatesRemoved?: number;
+  fallback48hEligibleCount?: number;
+  failedFeedCount?: number;
+}
+
+const SAFE_REASON_KEY_RE = /^[a-z0-9_]{1,48}$/;
+
+const PIPELINE_COUNT_KEYS = [
+  'collectedCount',
+  'excludedTooOldCount',
+  'excludedFutureCount',
+  'excludedMissingDateCount',
+  'offTopicSkippedCount',
+  'lowValueSkippedCount',
+  'eventsMergedCount',
+  'historySkippedCount',
+  'duplicatesRemoved',
+  'fallback48hEligibleCount',
+  'failedFeedCount',
+] as const;
+
+export function sanitizeQualitySkippedReasons(
+  raw: Record<string, number> | undefined
+): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const clean: Record<string, number> = {};
+  let hasAny = false;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!SAFE_REASON_KEY_RE.test(key)) continue;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue;
+    clean[key] = Math.trunc(value);
+    hasAny = true;
+  }
+  return hasAny ? clean : undefined;
+}
+
+export function sanitizePipelineCounts(
+  raw: MorningDraftPipelineCounts | undefined
+): MorningDraftPipelineCounts | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const clean: MorningDraftPipelineCounts = {};
+  let hasAny = false;
+  for (const key of PIPELINE_COUNT_KEYS) {
+    const value = raw[key];
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue;
+    clean[key] = Math.trunc(value);
+    hasAny = true;
+  }
+  return hasAny ? clean : undefined;
+}
+
 export interface MorningDraftRunStatus {
   outcome: 'succeeded' | 'skipped' | 'failed';
   dateKey: string;
@@ -67,6 +127,8 @@ export interface MorningDraftRunStatus {
   code: string;
   reason: string;
   eligibleCount?: number;
+  qualitySkippedReasons?: Record<string, number>;
+  pipelineCounts?: MorningDraftPipelineCounts;
   attemptCount: number;
   freshnessWindowHours: 24;
   autoPublished: false;
@@ -172,6 +234,8 @@ export interface DraftStore {
     code: string;
     reason: string;
     eligibleCount?: number;
+    qualitySkippedReasons?: Record<string, number>;
+    pipelineCounts?: MorningDraftPipelineCounts;
     nowIso?: string;
   }): Promise<MorningDraftRunStatus>;
   saveGeneratedDraft(

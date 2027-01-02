@@ -52,5 +52,41 @@
     "feedUrl": "https://feeds.npr.org/1019/rss.xml",
     "enabled": true,
     "licenseNote": "Public RSS feed provided for personal and non-commercial use with attribution and link back to NPR."
+  },
+  {
+    "id": "ars-technica-ai",
+    "publisher": "Ars Technica",
+    "name": "Ars Technica — AI",
+    "category": "Artificial Intelligence",
+    "feedUrl": "https://arstechnica.com/ai/feed/",
+    "enabled": true,
+    "licenseNote": "Public RSS feed provided for headline and summary reading with attribution and link back to Ars Technica."
+  },
+  {
+    "id": "the-verge-ai",
+    "publisher": "The Verge",
+    "name": "The Verge — AI",
+    "category": "Artificial Intelligence",
+    "feedUrl": "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
+    "enabled": true,
+    "licenseNote": "Public Atom feed provided for headline and summary reading with attribution and link back to The Verge."
+  },
+  {
+    "id": "ieee-spectrum-ai",
+    "publisher": "IEEE Spectrum",
+    "name": "IEEE Spectrum — AI",
+    "category": "Artificial Intelligence & Engineering",
+    "feedUrl": "https://spectrum.ieee.org/feeds/topic/artificial-intelligence.rss",
+    "enabled": true,
+    "licenseNote": "Public RSS feed provided for headline and summary reading with attribution and link back to IEEE Spectrum."
+  },
+  {
+    "id": "cnbc-tech",
+    "publisher": "CNBC",
+    "name": "CNBC — Technology",
+    "category": "Technology & Business",
+    "feedUrl": "https://www.cnbc.com/id/19854910/device/rss/rss.html",
+    "enabled": true,
+    "licenseNote": "Public RSS feed provided for non-commercial headline and summary reading with attribution and link back to CNBC."
   }
 ]

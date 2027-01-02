@@ -49,7 +49,8 @@ export type QualityFlag =
   | 'promotional_sponsored'
   | 'listicle_roundup'
   | 'generic_opinion'
-  | 'superficial_ai_mention';
+  | 'superficial_ai_mention'
+  | 'reader_callout';
 
 export interface EditorialScoreBreakdown {
   significance: number;
@@ -205,7 +206,7 @@ const PRODUCT_LAUNCH_INFRA_RE =
   /\b(launches?|launched|releases?|released|unveils?|unveiled|introduces?|introduced|deploys?|deployed|rolls? out|open[- ]sources?|expands? .* (?:capacity|packaging|data cent(?:er|re)|fab)|announces?|announced|ships?|shipped|partners? with|acquires?|acquisition|merger|raises? \$|funding|invests?|investment)\b/i;
 
 const POLICY_REGULATION_LEGAL_RE =
-  /\b(regulat(?:ion|ory|e|es|ed)|lawmakers?|congress|senate|parliament|european union|\beu\b|ftc|doj|sec|copyright|intellectual property|antitrust|ban(?:s|ned)?|export (?:control|rule|limit)|government briefing|attorney general|bill|legislation|court|ruling|judge|lawsuit|sues?|sued|charges?|charged|indict(?:ed|ment)?|fine(?:d|s)?|safety audit|ai safety|treaty|executive order|policy|compliance)\b/i;
+  /\b(regulat(?:ion(?:s)?|ory|e|es|ed)|lawmakers?|congress|senate|parliament|european union|\beu\b|ftc|doj|sec|copyright|intellectual property|antitrust|ban(?:s|ned)?|export (?:control|rule|limit)|government briefing|attorneys? general|bills?|legislation|courts?|rulings?|judges?|lawsuits?|sues?|sued|charges?|charged|indict(?:ed|ment)?|fine(?:d|s)?|safety audit|ai safety|treaty|executive order|policy|compliance|lobbying|litigation|legal (?:action|challenge|battle)|settlement(?:s)?|enforcement|mandate(?:s|d)?|oversight|safeguards?)\b/i;
 
 const CORPORATE_ACCOUNTABILITY_RE =
   /\b(apologiz(?:e|es|ed)|apologis(?:e|es|ed)|resigns?|resigned|fired|ousted|layoffs?|cuts? \d+|recall(?:s|ed)?|shut(?:s)? down|investigates?|investigation|probe|whistleblower|leaked|earnings|revenue|cost(?:s)? [£$€]?\d|smuggl(?:ing|ed))\b/i;
@@ -215,7 +216,7 @@ const MONETARY_SCALE_RE =
   /(?:[$€£]\s*\d[\d,.]*(?:\s*(?:k|m|b|million|billion|trillion))?|\b\d[\d,.]*\s*(?:million|billion|trillion)\b)/i;
 
 const BROAD_IMPACT_RE =
-  /\b(millions?|billions?|global|worldwide|international|bilateral|us[- ]china|pact|treaty|accord|runaway|existential|frontier|industry|sector|nationwide|national|public|society|societal|consumers?|workers?|jobs?|job hunt|labor market|labour market|employment|economy|economic|supply chain|critical infrastructure|hospitals?|healthcare|schools?|education|universities?|banks?|financial|retailers?|supermarket|grid|power grid|energy|electricity|climate|environment(?:al)?|security|privacy|creators?|artists?|arts sector|developers?|enterprises?|businesses?|governments?|parliament|law|legislation|citizens?|users?|safety|data[- ]?cent(?:er|re)(?:s)?)\b/i;
+  /\b(millions?|billions?|global|worldwide|international|bilateral|us[- ]china|pact|treaty|accord|runaway|existential|frontier|industry|sector|nationwide|national|public|society|societal|consumers?|customers?|people|individuals?|households?|families|patients?|students?|children|communities?|voters?|taxpayers?|workers?|jobs?|job hunt|labor market|labour market|employment|economy|economic|supply chain|critical infrastructure|hospitals?|healthcare|schools?|education|universities?|banks?|financial|retailers?|supermarket|grid|power grid|energy|electricity|climate|environment(?:al)?|security|privacy|creators?|artists?|arts sector|developers?|enterprises?|business(?:es)?|governments?|parliament|lawmakers?|regulators?|attorneys? general|laws?|bills?|lawsuits?|legislation|citizens?|users?|safety|accountability|harms?|civil rights|public health|safeguards?|data[- ]?cent(?:er|re)(?:s)?)\b/i;
 
 // Educational value signals
 const EDUCATIONAL_DEPTH_RE =
@@ -239,6 +240,9 @@ const PROMO_SPONSORED_RE =
 
 const LISTICLE_ROUNDUP_RE =
   /\b(?:(?:three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:dumb|weird|wild|crazy|hilarious|funny|bizarre|worst|best|top|biggest|most\s+\w+)\s+(?:ai\s+)?(?:moments|things|ways|reasons|fails|memes|trends|gadgets|apps)|dumb ai moments|year in review|in review:|the year'?s (?:best|worst|weirdest|dumbest)|(?:a\s+)?(?:running|ongoing|rolling|living)\s+(?:list|tracker|log|roundup|directory)|(?:weekly|monthly|daily)\s+(?:ai\s+)?roundup|everything we know|(?:ai\s+)?graveyard\s*:\s*(?:a\s+)?(?:running\s+)?list|directory of\s+(?:ai\s+)?(?:startups?|projects?|tools?))\b/i;
+
+const READER_CALLOUT_RE =
+  /\b(?:share your (?:memories|stories|thoughts|experiences|photos|pictures|views)|we['’]?d like to hear (?:from you|your)|tell us (?:your|about|what you think)|send us your|submit your (?:stories|photos|questions|memories)|reader(?:s)?['’]? (?:callout|poll|stories|memories)|join our callout)\b/i;
 
 const OPINION_MARKER_RE =
   /^(?:opinion|editorial|commentary|column|essay|op-ed)\s*[:—-]/i;
@@ -369,11 +373,14 @@ export function assessEditorialQuality(
 
   const isListiclePreview =
     LISTICLE_ROUNDUP_RE.test(headlineLower) || LISTICLE_ROUNDUP_RE.test(descriptionLower);
+  const isReaderCalloutPreview =
+    READER_CALLOUT_RE.test(headlineLower) || READER_CALLOUT_RE.test(descriptionLower);
   const hasStrongDevelopment =
-    hasSecurityIncident ||
-    hasResearchBreakthrough ||
-    (hasPolicyOrLegal && !isListiclePreview) ||
-    (hasLaunchOrInfra && !TRIVIAL_PRODUCT_TWEAK_RE.test(headlineLower) && !isListiclePreview);
+    !isReaderCalloutPreview &&
+    (hasSecurityIncident ||
+      hasResearchBreakthrough ||
+      (hasPolicyOrLegal && !isListiclePreview) ||
+      (hasLaunchOrInfra && !TRIVIAL_PRODUCT_TWEAK_RE.test(headlineLower) && !isListiclePreview));
 
   // --- 2. Real-World Impact (0 - 20) ---
   let impact = 0;
@@ -450,6 +457,11 @@ export function assessEditorialQuality(
     penalty += hasStrongDevelopment ? 15 : 38;
   }
 
+  if (isReaderCalloutPreview) {
+    qualityFlags.push('reader_callout');
+    penalty += 42;
+  }
+
   const isOpinion = OPINION_MARKER_RE.test(headline) && !hasStrongDevelopment;
   if (isOpinion) {
     qualityFlags.push('generic_opinion');
@@ -476,6 +488,7 @@ export function assessEditorialQuality(
     qualityFlags.includes('tutorial_howto') && !hasStrongDevelopment;
   const hardExcludeListicle =
     qualityFlags.includes('listicle_roundup') && !hasStrongDevelopment;
+  const hardExcludeReaderCallout = qualityFlags.includes('reader_callout');
   const hardExcludeSuperficial =
     qualityFlags.includes('superficial_ai_mention') && !hasStrongDevelopment;
 
@@ -487,6 +500,7 @@ export function assessEditorialQuality(
     hardExcludeCelebrity ||
     hardExcludeTutorial ||
     hardExcludeListicle ||
+    hardExcludeReaderCallout ||
     hardExcludeSuperficial ||
     belowMinRelevance ||
     belowMinImpact ||
@@ -494,6 +508,7 @@ export function assessEditorialQuality(
 
   let exclusionReason: string | undefined;
   if (hardExcludePromo) exclusionReason = 'promotional or sponsored content';
+  else if (hardExcludeReaderCallout) exclusionReason = 'reader callout or audience submission request without a new development';
   else if (hardExcludeCelebrity) exclusionReason = 'celebrity, entertainment, or culture piece with superficial AI link';
   else if (hardExcludeTutorial) exclusionReason = 'basic product tutorial or how-to guide';
   else if (hardExcludeListicle) exclusionReason = 'listicle, tracker, or roundup without a major new development';

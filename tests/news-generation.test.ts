@@ -19,6 +19,7 @@ import {
   sanitizeContentHistory,
 } from '../server/history.ts';
 import {
+  MAX_ITEMS_PER_FEED,
   canonicalizeUrl,
   collectNewsFromSources,
   deduplicateArticles,
@@ -228,6 +229,69 @@ describe('RSS source configuration & URL safety', () => {
     assert.ok(
       sources.every((s) => /ai|artificial intelligence|tech|science/i.test(`${s.name} ${s.category}`))
     );
+    // Verify newly added reliable free public AI/tech sources are configured
+    for (const requiredId of ['ars-technica-ai', 'the-verge-ai', 'ieee-spectrum-ai', 'cnbc-tech']) {
+      assert.ok(ids.has(requiredId), `Expected source ${requiredId} to be configured`);
+    }
+  });
+
+  it('retains up to MAX_ITEMS_PER_FEED (20) items per feed and parses/classifies new feed formats accurately', () => {
+    assert.equal(MAX_ITEMS_PER_FEED, 20);
+
+    // Generate 25 RSS items newest-first; default parseFeedXml should retain 20 (including item #10)
+    const itemsXml = Array.from({ length: 25 }, (_, i) => {
+      const hour = String(24 - i).padStart(2, '0');
+      return `<item>
+        <title>AI infrastructure update ${i + 1}</title>
+        <link>https://www.theguardian.com/technology/2027/jan/01/item-${i + 1}</link>
+        <description>Major policy update for data-centres affecting millions of users.</description>
+        <pubDate>Fri, 01 Jan 2027 ${hour}:00:00 GMT</pubDate>
+      </item>`;
+    }).join('\n');
+    const parsedRss = parseFeedXml(`<rss version="2.0"><channel>${itemsXml}</channel></rss>`, SAMPLE_SOURCE);
+    assert.equal(parsedRss.length, 20);
+    assert.ok(parsedRss.some((a) => a.headline === 'AI infrastructure update 10'));
+    assert.ok(!parsedRss.some((a) => a.headline === 'AI infrastructure update 25'));
+
+    // Verify Atom parsing & AI/tech classification for The Verge AI format
+    const vergeAtom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <entry>
+          <title>Anthropic announces new AI safety evaluation framework</title>
+          <link rel="alternate" type="text/html" href="https://www.theverge.com/ai-artificial-intelligence/12345/anthropic-safety" />
+          <summary>The framework tests frontier LLM models against cybersecurity risks for enterprise users.</summary>
+          <published>2027-01-01T16:56:47-05:00</published>
+        </entry>
+      </feed>`;
+    const parsedVerge = parseFeedXml(vergeAtom, {
+      id: 'the-verge-ai',
+      publisher: 'The Verge',
+      name: 'The Verge — AI',
+      category: 'Artificial Intelligence',
+    });
+    assert.equal(parsedVerge.length, 1);
+    assert.equal(parsedVerge[0].publishedAt, '2027-01-01T21:56:47.000Z');
+    assert.equal(isAiTechArticle(parsedVerge[0]), true);
+
+    // Verify RSS 2.0 parsing & classification for Ars Technica AI / IEEE Spectrum AI / CNBC Tech
+    const cnbcRss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0"><channel>
+        <item>
+          <title>OpenAI, Anthropic, and Google face new state AI safety regulation law</title>
+          <link>https://www.cnbc.com/2027/01/01/ny-ai-raise-act.html</link>
+          <description>Lawmakers enforced compliance rules and safety reporting requirements for frontier AI developers.</description>
+          <pubDate>Fri, 01 Jan 2027 14:30:00 GMT</pubDate>
+        </item>
+      </channel></rss>`;
+    const parsedCnbc = parseFeedXml(cnbcRss, {
+      id: 'cnbc-tech',
+      publisher: 'CNBC',
+      name: 'CNBC — Technology',
+      category: 'Technology & Business',
+    });
+    assert.equal(parsedCnbc.length, 1);
+    assert.equal(parsedCnbc[0].publishedAt, '2027-01-01T14:30:00.000Z');
+    assert.equal(isAiTechArticle(parsedCnbc[0]), true);
   });
 
   it('filters out unrelated general news, sports, and celebrity stories while keeping AI/tech items', () => {
@@ -1103,8 +1167,8 @@ describe('Event-level deduplication', () => {
 describe('RSS feed selection isolation', () => {
   const configuredSources = loadConfiguredSources();
 
-  it('resolves exact 1, 3, and 6 selected feeds and rejects empty, missing, unknown, or disabled selections', () => {
-    assert.equal(configuredSources.length, 6);
+  it('resolves exact 1, 3, and all 10 selected feeds and rejects empty, missing, unknown, or disabled selections', () => {
+    assert.equal(configuredSources.length, 10);
 
     const one = resolveSelectedSources(configuredSources, ['npr-tech']);
     assert.equal(one.ok, true);
@@ -1128,16 +1192,16 @@ describe('RSS feed selection isolation', () => {
       );
     }
 
-    const allSix = resolveSelectedSources(
+    const allTen = resolveSelectedSources(
       configuredSources,
       configuredSources.map((s) => s.id)
     );
-    assert.equal(allSix.ok, true);
-    if (allSix.ok) {
-      assert.equal(allSix.sources.length, 6);
+    assert.equal(allTen.ok, true);
+    if (allTen.ok) {
+      assert.equal(allTen.sources.length, 10);
     }
 
-    // Empty array must never fall back to all 6 feeds
+    // Empty array must never fall back to all 10 feeds
     const empty = resolveSelectedSources(configuredSources, []);
     assert.equal(empty.ok, false);
     if (!empty.ok) {

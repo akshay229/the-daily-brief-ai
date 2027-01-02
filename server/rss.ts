@@ -9,7 +9,7 @@ import type {
 const MAX_FEED_BYTES = 2 * 1024 * 1024; // 2 MB cap per feed
 const MAX_DESCRIPTION_LENGTH = 550;
 const FETCH_TIMEOUT_MS = 8000;
-const MAX_ITEMS_PER_FEED = 8;
+export const MAX_ITEMS_PER_FEED = 20;
 
 const TRACKING_PARAMS = new Set([
   'fbclid',

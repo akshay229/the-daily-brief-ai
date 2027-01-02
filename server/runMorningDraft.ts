@@ -113,6 +113,28 @@ export async function executeMorningDraftCli(
       return 0;
     }
 
+    const counts = result.pipelineCounts;
+    const countParts: string[] = [];
+    if (counts) {
+      if (typeof counts.excludedTooOldCount === 'number') countParts.push(`olderThan24h=${counts.excludedTooOldCount}`);
+      if (typeof counts.excludedFutureCount === 'number' && counts.excludedFutureCount > 0) countParts.push(`future=${counts.excludedFutureCount}`);
+      if (typeof counts.excludedMissingDateCount === 'number' && counts.excludedMissingDateCount > 0) countParts.push(`missingDate=${counts.excludedMissingDateCount}`);
+      if (typeof counts.offTopicSkippedCount === 'number') countParts.push(`offTopic=${counts.offTopicSkippedCount}`);
+      if (typeof counts.lowValueSkippedCount === 'number') countParts.push(`lowValue=${counts.lowValueSkippedCount}`);
+      if (typeof counts.eventsMergedCount === 'number' && counts.eventsMergedCount > 0) countParts.push(`mergedEvents=${counts.eventsMergedCount}`);
+      if (typeof counts.historySkippedCount === 'number' && counts.historySkippedCount > 0) countParts.push(`historySkipped=${counts.historySkippedCount}`);
+      if (typeof counts.duplicatesRemoved === 'number' && counts.duplicatesRemoved > 0) countParts.push(`duplicatesRemoved=${counts.duplicatesRemoved}`);
+      if (typeof counts.failedFeedCount === 'number' && counts.failedFeedCount > 0) countParts.push(`failedFeeds=${counts.failedFeedCount}`);
+      if (typeof counts.fallback48hEligibleCount === 'number') countParts.push(`fallback48hEligible=${counts.fallback48hEligibleCount}`);
+    }
+    const reasonSummary =
+      result.qualitySkippedReasons && Object.keys(result.qualitySkippedReasons).length > 0
+        ? Object.entries(result.qualitySkippedReasons)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([k, v]) => `${k}=${v}`)
+            .join(',')
+        : '';
+
     const details = [
       `dateKey=${result.dateKey}`,
       `httpStatus=${result.statusCode}`,
@@ -120,6 +142,8 @@ export async function executeMorningDraftCli(
       ...(typeof result.eligibleCount === 'number'
         ? [`eligibleCount=${result.eligibleCount}`]
         : []),
+      ...countParts,
+      ...(reasonSummary ? [`qualitySkippedReasons={${reasonSummary}}`] : []),
       `message=${result.error}`,
     ].join(', ');
     safeErr(`Morning draft generation failed (${details})`);

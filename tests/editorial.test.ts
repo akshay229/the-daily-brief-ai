@@ -1025,4 +1025,76 @@ describe('Editorial importance scoring & quality filtering', () => {
     const liFiltered = filterQualityArticles([lowImpactHighScore]);
     assert.equal(liFiltered.skippedReasons.below_min_impact, 1);
   });
+
+  it('matches singular and plural legal/business terminology and excludes reader-callout posts without weakening editorial floors', () => {
+    assert.equal(MIN_EDITORIAL_IMPORTANCE_SCORE, 45);
+    assert.equal(MIN_EDITORIAL_RELEVANCE_SCORE, 8);
+    assert.equal(MIN_EDITORIAL_IMPACT_SCORE, 4);
+
+    // Plural laws + singular business + customers + bills + lawmakers
+    const lobbyingStory = makeArticle({
+      id: 'lobby-laws',
+      publisher: 'The Guardian',
+      headline: 'Inside the lobbying war over the US AI laws',
+      description:
+        'Lobbying intensifies as state lawmakers propose more AI bills. A business owner warned bills hurt customers and local business.',
+      publishedAt: hoursAgo(6),
+    });
+    const lobbyQ = assessEditorialQuality(lobbyingStory);
+    assert.equal(lobbyQ.hasStrongDevelopment, true);
+    assert.ok(lobbyQ.breakdown.significance >= 24);
+    assert.ok(
+      lobbyQ.breakdown.impact >= MIN_EDITORIAL_IMPACT_SCORE,
+      `Expected impact >= 4 for plural laws/business story, got ${lobbyQ.breakdown.impact}`
+    );
+    assert.ok(lobbyQ.breakdown.relevance >= MIN_EDITORIAL_RELEVANCE_SCORE);
+    assert.equal(lobbyQ.excludedLowValue, false);
+
+    // Plural lawsuits + attorneys general + accountability/harms/people
+    const lawsuitsStory = makeArticle({
+      id: 'chatbot-lawsuits',
+      publisher: 'The Guardian',
+      headline: 'Wave of lawsuits takes on AI chatbots harms and demands accountability',
+      description:
+        'Dozens of lawsuits from individuals and state attorneys general allege AI chatbots cause real-world harm to people.',
+      publishedAt: hoursAgo(8),
+    });
+    const lawsuitsQ = assessEditorialQuality(lawsuitsStory);
+    assert.equal(lawsuitsQ.hasStrongDevelopment, true);
+    assert.ok(lawsuitsQ.breakdown.significance >= 24, `Expected legal significance >= 24, got ${lawsuitsQ.breakdown.significance}`);
+    assert.ok(lawsuitsQ.breakdown.impact >= MIN_EDITORIAL_IMPACT_SCORE, `Expected impact >= 4, got ${lawsuitsQ.breakdown.impact}`);
+    assert.equal(lawsuitsQ.excludedLowValue, false);
+
+    // Reader callout mentioning "unveiled" and "three billion" must NOT trigger launch significance
+    const readerCallout = makeArticle({
+      id: 'iphone-callout',
+      publisher: 'The Guardian',
+      headline: 'The iPhone is turning 20: share your memories',
+      description:
+        'The iPhone was first unveiled in 2007 and more than three billion units have sold since its launch. We’d like to hear your memories.',
+      publishedAt: hoursAgo(10),
+    });
+    const calloutQ = assessEditorialQuality(readerCallout);
+    assert.equal(calloutQ.hasStrongDevelopment, false);
+    assert.ok(calloutQ.qualityFlags.includes('reader_callout'));
+    assert.equal(calloutQ.excludedLowValue, true);
+    assert.ok(calloutQ.exclusionReason?.includes('reader callout'));
+
+    const filtered = filterQualityArticles([lobbyingStory, lawsuitsStory, readerCallout]);
+    assert.equal(filtered.qualifiedArticles.length, 2);
+    assert.equal(filtered.skippedReasons.reader_callout, 1);
+
+    // Ensure niche low-impact AI story is still blocked by the impact floor
+    const stillLowImpact = makeArticle({
+      id: 'niche-note',
+      publisher: 'MIT Technology Review',
+      headline: 'DeepMind publishes short neural evaluation note',
+      description: 'Internal architecture latency numbers from a controlled benchmark run.',
+      publishedAt: hoursAgo(5),
+    });
+    const nicheQ = assessEditorialQuality(stillLowImpact);
+    assert.equal(nicheQ.breakdown.impact, 0);
+    assert.equal(nicheQ.excludedLowValue, true);
+  });
 });
+
